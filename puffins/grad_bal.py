@@ -106,9 +106,23 @@ def pot_temp_avg_unif_ro(
     rot_rate: float = ROT_RATE_EARTH,
     radius: float = RAD_EARTH,
     grav: float = GRAV_EARTH,
+    burg_num: float | None = None,
 ) -> ArrayLike:
-    """Potential temperature in gradient balance with fixed-Ro u wind."""
-    prefactor = ross_num * rot_rate**2 * radius**2 / (2 * grav * height)
+    """Potential temperature in gradient balance with fixed-Ro u wind.
+
+    The depth-averaged potential temperature balancing ``u_unif_ro`` at the
+    tropopause, with no wind at the surface, through the full-angle gradient
+    wind balance ``f u + u**2 tan(lat) / a = -(g H / (a theta_ref))
+    d(theta)/d(lat)``.
+
+    If ``burg_num`` is given it overrides the planetary Burger number
+    ``g H / (Omega a)**2`` computed from ``grav``, ``height``, ``rot_rate``,
+    and ``radius``.
+    """
+    if burg_num is None:
+        prefactor = ross_num * rot_rate**2 * radius**2 / (2 * grav * height)
+    else:
+        prefactor = 0.5 * ross_num / burg_num
     coslat = cosdeg(lat)
     cosascent = cosdeg(lat_ascent)
     cos_ratio = cosascent / coslat

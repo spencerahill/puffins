@@ -185,6 +185,59 @@ class TestPotTempAvgUnifRo:
         val = pot_temp_avg_unif_ro(15.0, 15.0, 300.0, 1.0)
         assert val == pytest.approx(300.0, rel=1e-12)
 
+    @pytest.mark.parametrize(
+        ("lat_a", "ross"), [(0.0, 0.4), (8.0, 0.4), (8.0, 1.0), (-12.0, 0.15)]
+    )
+    def test_gradient_wind_balance(self, lat_a: float, ross: float) -> None:
+        """The field balances u_unif_ro through the full-angle gradient wind,
+        f u + u^2 tan(lat) / a = -(g H / (a theta_ref)) d(theta)/d(lat).
+
+        The latitude derivative is a centered difference with a 1e-4 degree
+        step, whose residual measured 1.4e-10 of the largest left-hand side
+        over these four cases (2026-11-07); a coefficient wrong by 1% leaves
+        a residual of order 1e-2.
+        """
+        lats = np.array([-50.0, -20.0, 3.0, 15.0, 35.0, 60.0])
+        step = 1e-4
+        kw = dict(
+            height=HEIGHT,
+            theta_ref=THETA_REF,
+            rot_rate=ROT_RATE,
+            radius=RADIUS,
+            grav=GRAV,
+        )
+        theta_plus = pot_temp_avg_unif_ro(lats + step, lat_a, 300.0, ross, **kw)
+        theta_minus = pot_temp_avg_unif_ro(lats - step, lat_a, 300.0, ross, **kw)
+        dtheta_dlat = (theta_plus - theta_minus) / (2 * np.deg2rad(step))
+        rhs = -(GRAV * HEIGHT / (RADIUS * THETA_REF)) * dtheta_dlat
+        u = u_unif_ro(lats, lat_a, ross, rot_rate=ROT_RATE, radius=RADIUS)
+        latr = np.deg2rad(lats)
+        lhs = 2 * ROT_RATE * np.sin(latr) * u + u**2 * np.tan(latr) / RADIUS
+        np.testing.assert_allclose(rhs, lhs, rtol=0, atol=1e-8 * np.abs(lhs).max())
+
+    def test_burg_num_overrides_dimensional_params(self) -> None:
+        """An explicit burg_num equal to g H / (Omega a)^2 reproduces the
+        field built from the dimensional parameters, and a different one
+        rescales the departure from the ascent value by its inverse."""
+        lats = np.array([-30.0, -10.0, 20.0, 40.0])
+        dims = dict(height=HEIGHT, rot_rate=ROT_RATE, radius=RADIUS, grav=GRAV)
+        burg = GRAV * HEIGHT / (ROT_RATE * RADIUS) ** 2
+        from_dims = pot_temp_avg_unif_ro(
+            lats, 5.0, 300.0, 0.7, theta_ref=THETA_REF, **dims
+        )
+        from_burg = pot_temp_avg_unif_ro(
+            lats, 5.0, 300.0, 0.7, theta_ref=THETA_REF, burg_num=burg, **dims
+        )
+        np.testing.assert_allclose(from_burg, from_dims, rtol=1e-14)
+        from_half = pot_temp_avg_unif_ro(
+            lats, 5.0, 300.0, 0.7, theta_ref=THETA_REF, burg_num=burg / 2, **dims
+        )
+        np.testing.assert_allclose(
+            np.asarray(from_half) - 300.0,
+            2 * (np.asarray(from_dims) - 300.0),
+            rtol=1e-12,
+        )
+
 
 class TestPotTempAvgUnifRoSmallAng:
     @staticmethod

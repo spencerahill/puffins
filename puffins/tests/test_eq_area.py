@@ -23,6 +23,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import scipy.integrate
 import scipy.optimize
 import xarray as xr
 
@@ -45,6 +46,8 @@ from puffins.eq_area import (
     equal_area_cqe_fixed_tt,
     equal_area_lh88,
     equal_area_lh88_fixed_temp_tropo,
+    equal_area_unif_ro_bouss,
+    equal_area_unif_ro_bouss_eq_ascent,
     heat_flux_mean_ro,
     mom_flux_mean_ro,
     pot_temp_lin_ro_eq_area,
@@ -135,6 +138,72 @@ def _equal_area_residuals(
     diff = theta - _rce_small_angle(lat_rad, delta_h, theta_ref)
     scale = np.abs(diff).max() * lat_rad[-1]
     return float(diff[-1]), float(np.trapezoid(diff, lat_rad) / scale)
+
+
+def _g_unif_ro_raw(sinlat: float, ro: float) -> float:
+    """Shape of the full-angle uniform-Ro field with equatorial ascent.
+
+    (theta_eq - theta) / theta_ref = Ro / (2 Bu) * G(sin(lat)), with
+    G = Ro sin^4/cos^2 + 2 (1 - Ro) (-ln(cos^2) - sin^2).  Integrating the
+    gradient wind balance with u = Ro u_amc, the Coriolis term f u gives Ro
+    times C = 2 (-ln(cos^2) - sin^2), the metric term u^2 tan(lat) / a gives
+    Ro^2 times (sin^4/cos^2 - C), and G is their sum divided by Ro.  This
+    form shares no code with grad_bal.pot_temp_avg_unif_ro.
+    """
+    x = sinlat**2
+    return float(ro * x**2 / (1 - x) + 2 * (1 - ro) * (-np.log1p(-x) - x))
+
+
+def _int_g_unif_ro_raw(sinlat: float, ro: float) -> float:
+    """Closed-form integral of _g_unif_ro_raw over sin(lat) from 0."""
+    s = sinlat
+    amc = -(s**3) / 3 - s + np.arctanh(s)
+    coriolis = 2 * s - (1 + s) * np.log1p(s) + (1 - s) * np.log1p(-s) - s**3 / 3
+    return float(ro * amc + 2 * (1 - ro) * coriolis)
+
+
+def _edge_unif_ro_full_angle_raw(ro: float, therm: float) -> float:
+    """Sine of the full-angle uniform-Ro edge under the HH80 forcing.
+
+    With theta_rce / theta_ref = 1 + delta_h / 3 - delta_h sin^2(lat),
+    continuity at the edge s eliminates theta_eq, and the energy integral
+    divided by theta_ref Ro / (2 Bu) becomes
+    -(4/3) (Bu delta_h / Ro) s^3 + s G(s) - int_0^s G = 0.  At Ro = 1 this
+    is Eq. 17 of Held and Hou (1980).
+    """
+
+    def _resid(s: float) -> float:
+        return float(
+            -(4.0 / 3.0) * (therm / ro) * s**3
+            + s * _g_unif_ro_raw(s, ro)
+            - _int_g_unif_ro_raw(s, ro)
+        )
+
+    return float(scipy.optimize.brentq(_resid, 1e-3, 0.999, xtol=1e-15, rtol=1e-15))
+
+
+def _theta_unif_ro_raw(
+    sinlat: float,
+    sinlat_1: float,
+    theta_1: float,
+    ro: float,
+    burg: float,
+    theta_ref: float,
+) -> float:
+    """Full-angle uniform-Ro field for ascent at sinlat_1 (Hill et al. 2022),
+    in sin(latitude) throughout rather than through degrees."""
+    cos2 = 1 - sinlat**2
+    cos2_a = 1 - sinlat_1**2
+    return float(
+        theta_1
+        - theta_ref
+        * ro
+        / (2 * burg)
+        * (
+            (2 - ro) * cos2
+            + cos2_a * (2 * (1 - ro) * np.log(cos2_a / cos2) + ro * cos2_a / cos2 - 2)
+        )
+    )
 
 
 def _fake_failed_root(*args: object, **kwargs: object) -> types.SimpleNamespace:
@@ -1141,6 +1210,197 @@ class TestEqualAreaBouss:
         np.testing.assert_allclose(sol[3], theta_eq_analytic, atol=0.01)
 
 
+class TestEqualAreaUnifRoBoussEqAscent:
+    """Tests for equal_area_unif_ro_bouss_eq_ascent.
+
+    Over the nine closed-form cases below, the solver agreed with the
+    closed-form edge equation to 1.4e-12 relative in sin(edge) and to
+    2.1e-11 K in theta_eq (measured 2026-11-07), hence the tolerances.
+    """
+
+    @pytest.mark.parametrize("ro", [1.0, 0.6, 0.27])
+    @pytest.mark.parametrize("therm", [0.02, 0.05, 0.15])
+    def test_matches_closed_form_edge_equation(self, ro: float, therm: float) -> None:
+        """Edge and equatorial temperature match the closed-form edge
+        equation under the HH80 full-angle forcing."""
+        burg = therm / DELTA_H
+        rce = _rce_lh88_func(0.0, THETA_REF, DELTA_H)
+        sinlat_edge, theta_eq = equal_area_unif_ro_bouss_eq_ascent(
+            ro, burg, rce, theta_ref=THETA_REF
+        )
+        sinlat_expected = _edge_unif_ro_full_angle_raw(ro, therm)
+        theta_eq_expected = THETA_REF * (
+            1
+            + DELTA_H / 3
+            - DELTA_H * sinlat_expected**2
+            + ro / (2 * burg) * _g_unif_ro_raw(sinlat_expected, ro)
+        )
+        np.testing.assert_allclose(sinlat_edge, sinlat_expected, rtol=1e-10)
+        np.testing.assert_allclose(theta_eq, theta_eq_expected, rtol=0, atol=1e-9)
+
+    @pytest.mark.parametrize("therm", [0.02, 0.15])
+    def test_unit_ro_matches_hh80_eq17(self, therm: float) -> None:
+        """At Ro = 1 the edge solves Eq. 17 of Held and Hou (1980)."""
+
+        def _eq17(s: float) -> float:
+            return float(
+                (1 / 3) * (4 * therm - 1) * s**3
+                - s**5 / (1 - s**2)
+                - s
+                + 0.5 * np.log((1 + s) / (1 - s))
+            )
+
+        expected = scipy.optimize.brentq(_eq17, 1e-3, 0.999, xtol=1e-15, rtol=1e-15)
+        sinlat_edge = equal_area_unif_ro_bouss_eq_ascent(
+            1.0,
+            therm / DELTA_H,
+            _rce_lh88_func(0.0, THETA_REF, DELTA_H),
+            theta_ref=THETA_REF,
+        )[0]
+        np.testing.assert_allclose(sinlat_edge, expected, rtol=1e-10)
+
+    @pytest.mark.parametrize("ro", [1.0, 0.5])
+    def test_approaches_small_angle_closed_forms(self, ro: float) -> None:
+        """As the cell narrows, the edge and equatorial temperature approach
+        cell_edge_mean_ro and eq_pot_temp_mean_ro, with the relative edge
+        departure falling like the edge latitude squared: a fourfold drop in
+        burg_delh cuts it by four (measured 3.98 to 4.00, 2026-11-07)."""
+        rce = _rce_lh88_func(0.0, THETA_REF, DELTA_H)
+        rel = []
+        for therm in (1e-3, 2.5e-4):
+            sinlat_edge, theta_eq = equal_area_unif_ro_bouss_eq_ascent(
+                ro, therm / DELTA_H, rce, theta_ref=THETA_REF
+            )
+            edge_small = float(cell_edge_mean_ro(ro, therm))
+            rel.append(np.rad2deg(np.arcsin(sinlat_edge)) / edge_small - 1)
+            depression = THETA_REF * 5 * therm * DELTA_H / (18 * ro)
+            theta_eq_small = eq_pot_temp_mean_ro(
+                ro, therm, DELTA_H, theta_ref=THETA_REF
+            )
+            assert abs(theta_eq - theta_eq_small) < 2e-3 * depression
+        assert rel[0] < 0 and rel[1] < 0
+        assert abs(rel[1]) < 3e-4
+        np.testing.assert_allclose(rel[0] / rel[1], 4.0, rtol=0.01)
+
+    def test_full_angle_field_differs_from_scaled_amc(self) -> None:
+        """At Ro < 1 the edge differs from that of the AMC field scaled by
+        Ro (equal_area_bouss with del_h_over_ro times Ro), which omits the
+        Ro**2 scaling of the metric term; at Ro = 1 the two coincide."""
+        therm = 0.15
+        rce = _rce_lh88_func(0.0, THETA_REF, DELTA_H)
+        for ro, expect_equal in ((1.0, True), (0.27, False)):
+            sinlat_exact, theta_eq_exact = equal_area_unif_ro_bouss_eq_ascent(
+                ro, therm / DELTA_H, rce, theta_ref=THETA_REF
+            )
+            guess = [-sinlat_exact, 0.0, sinlat_exact, theta_eq_exact]
+            sinlat_scaled = equal_area_bouss(
+                guess, THETA_REF, ro * DELTA_H / therm, rce
+            )[2]
+            if expect_equal:
+                np.testing.assert_allclose(sinlat_scaled, sinlat_exact, rtol=1e-8)
+            else:
+                # Scaled AMC: 43.25 degrees; exact: 46.08 (2026-11-07).
+                assert np.rad2deg(np.arcsin(sinlat_exact)) - np.rad2deg(
+                    np.arcsin(sinlat_scaled)
+                ) == pytest.approx(2.83, abs=0.01)
+
+    def test_sinlat_bounds_bracket_the_edge(self) -> None:
+        """Bounds that bracket the edge give the same solution; bounds that
+        exclude it raise."""
+        burg = 0.05 / DELTA_H
+        rce = _rce_lh88_func(0.0, THETA_REF, DELTA_H)
+        default = equal_area_unif_ro_bouss_eq_ascent(
+            0.6, burg, rce, theta_ref=THETA_REF
+        )
+        narrow = equal_area_unif_ro_bouss_eq_ascent(
+            0.6,
+            burg,
+            rce,
+            theta_ref=THETA_REF,
+            sinlat_bounds=(0.9 * default[0], 1.1 * default[0]),
+        )
+        np.testing.assert_allclose(narrow, default, rtol=1e-11)
+        with pytest.raises(ValueError, match="does not change sign"):
+            equal_area_unif_ro_bouss_eq_ascent(
+                0.6,
+                burg,
+                rce,
+                theta_ref=THETA_REF,
+                sinlat_bounds=(1.1 * default[0], 0.999),
+            )
+
+    def test_raises_for_rce_increasing_poleward(self) -> None:
+        """A forcing warmer at the poles than at the equator has no cell."""
+
+        def _rce_inverted(sinlat: float) -> float:
+            return THETA_REF * (1 + DELTA_H * sinlat**2)
+
+        with pytest.raises(ValueError, match="no cell edge"):
+            equal_area_unif_ro_bouss_eq_ascent(
+                0.5, 0.05 / DELTA_H, _rce_inverted, theta_ref=THETA_REF
+            )
+
+
+@_IGNORE_QUAD_WARNINGS
+@_IGNORE_SOLVER_WANDER
+class TestEqualAreaUnifRoBouss:
+    """Tests for equal_area_unif_ro_bouss."""
+
+    def test_symmetric_forcing_matches_eq_ascent(self) -> None:
+        """Equatorial forcing gives mirror-image cells sharing the equator
+        as their inner edge, matching the equatorial-ascent solver."""
+        ro, burg = 0.5, 0.05 / DELTA_H
+        rce = _rce_lh88_func(0.0, THETA_REF, DELTA_H)
+        sinlat_edge, theta_eq = equal_area_unif_ro_bouss_eq_ascent(
+            ro, burg, rce, theta_ref=THETA_REF
+        )
+        init = [-0.9 * sinlat_edge, 0.02, 1.1 * sinlat_edge, theta_eq + 1.0]
+        sol = equal_area_unif_ro_bouss(init, ro, burg, rce, theta_ref=THETA_REF)
+        np.testing.assert_allclose(
+            sol, [-sinlat_edge, 0.0, sinlat_edge, theta_eq], rtol=0, atol=1e-8
+        )
+
+    def test_unit_ro_matches_equal_area_bouss_off_equator(self) -> None:
+        """At Ro = 1 it reproduces the AMC solver for off-equatorial forcing."""
+        burg = 0.1 / DELTA_H
+        rce = _rce_lh88_func(np.sin(np.deg2rad(6.0)), THETA_REF, DELTA_H)
+        init = [-0.5, 0.25, 0.55, THETA_REF * (1 + DELTA_H / 3)]
+        sol_amc = equal_area_bouss(init, THETA_REF, 1 / burg, rce)
+        sol = equal_area_unif_ro_bouss(init, 1.0, burg, rce, theta_ref=THETA_REF)
+        np.testing.assert_allclose(sol, sol_amc, rtol=0, atol=1e-9)
+
+    def test_off_equator_constraints_and_anchor(self) -> None:
+        """At Ro = 0.8 and forcing peaking at 6 degrees, the solution meets
+        all four equal-area constraints, evaluated with an independent
+        reconstruction of the temperature field, and lies poleward of the
+        AMC solution at every edge."""
+        ro, burg = 0.8, 0.1 / DELTA_H
+        sinlat_0 = np.sin(np.deg2rad(6.0))
+        rce = _rce_lh88_func(sinlat_0, THETA_REF, DELTA_H)
+        init = [-0.5, 0.25, 0.55, THETA_REF * (1 + DELTA_H / 3)]
+        sol_amc = equal_area_bouss(init, THETA_REF, 1 / burg, rce)
+        sol = equal_area_unif_ro_bouss(sol_amc, ro, burg, rce, theta_ref=THETA_REF)
+        sinlat_s, sinlat_1, sinlat_n, theta_1 = sol
+
+        def _diff(s: float) -> float:
+            theta = _theta_unif_ro_raw(s, sinlat_1, theta_1, ro, burg, THETA_REF)
+            return theta - rce(s)
+
+        scale = abs(_diff(sinlat_1))
+        for edge in (sinlat_s, sinlat_n):
+            assert abs(_diff(edge)) < 1e-6 * scale
+            integral = scipy.integrate.quad(_diff, sinlat_1, edge, epsabs=1e-12)[0]
+            assert abs(integral) < 1e-6 * scale * abs(edge - sinlat_1)
+        assert sinlat_s < sol_amc[0]
+        assert sinlat_1 > sol_amc[1]
+        assert sinlat_n > sol_amc[2]
+        # Anchors from a converged solve (residuals ~4e-8), 2026-11-07.
+        np.testing.assert_allclose(
+            np.rad2deg(np.arcsin(sol[:3])), [-38.5356, 20.5161, 28.8791], atol=2e-3
+        )
+        np.testing.assert_allclose(theta_1, 357.8478, atol=2e-3)
+
+
 @_IGNORE_QUAD_WARNINGS
 @_IGNORE_SOLVER_WANDER
 class TestEqualAreaCqe:
@@ -1278,6 +1538,16 @@ class TestSolverConvergenceChecks:
                     _rce_lh88_func(0.0, THETA_REF, DELTA_H),
                 ),
                 id="bouss",
+            ),
+            pytest.param(
+                lambda: equal_area_unif_ro_bouss(
+                    [-0.3, 0.0, 0.3, 360.0],
+                    0.5,
+                    0.02 / DELTA_H,
+                    _rce_lh88_func(0.0, THETA_REF, DELTA_H),
+                    theta_ref=THETA_REF,
+                ),
+                id="unif-ro-bouss",
             ),
             pytest.param(
                 lambda: equal_area_cqe(
