@@ -6,7 +6,7 @@ Held & Hou (1980), Lindzen & Hou (1988), and extensions. Includes
 analytical solutions for the small-angle, uniform-Rossby-number case,
 linear-Rossby-number profiles, and numerical solvers for Boussinesq,
 convective quasi-equilibrium (CQE), and fixed-tropopause-temperature
-variants.
+variants, including the uniform-Rossby-number case at full angle.
 
 References
 ----------
@@ -45,6 +45,7 @@ from .fixed_temp_tropo import (
 )
 from .grad_bal import (
     pot_temp_amc_cqe,
+    pot_temp_avg_unif_ro,
     pot_temp_avg_unif_ro_small_ang_eq_ascent,
     pot_temp_lin_ro_lata0_small_ang,
 )
@@ -1405,7 +1406,8 @@ def equal_area_bouss(
     multiply ``del_h_over_ro`` by Ro (the small-angle fixed-Ro field is
     the AMC field scaled by Ro); note this scaling is NOT exact at full
     angle, where the fixed-Ro gradient-balanced field has a different
-    functional form.
+    functional form.  ``equal_area_unif_ro_bouss`` solves the full-angle
+    fixed-Ro problem exactly.
 
     Parameters
     ----------
@@ -1464,6 +1466,364 @@ def equal_area_bouss(
         resid_tol=resid_tol,
         min_cell_width=min_cell_width,
     )
+
+
+# Boussinesq, uniform Rossby number at full angle, generic RCE field
+def _theta_hat_unif_ro_bouss(
+    sinlat: float,
+    sinlat_1: float,
+    theta_1: float,
+    theta_ref: float,
+    ross_num: float,
+    burg_num: float,
+) -> float:
+    """Depth-averaged potential temperature balancing the uniform-Ro wind.
+
+    The full-angle field of ``grad_bal.pot_temp_avg_unif_ro``, equal to
+    ``theta_1`` at ``sinlat_1``, computed from sin(latitude) directly rather
+    than through degrees.  Through degrees, ``arcsin`` makes the field NaN
+    wherever the root solver's trial step passes a pole, which ends the
+    solve; here the log term takes the magnitude of its argument, so the
+    field stays finite there, and ``_checked_root_solve`` still rejects any
+    root with an edge at or beyond a pole.  cos(lat)**2 is computed as
+    ``(1 - sin) * (1 + sin)``, which keeps its precision near the poles.
+    """
+    cos2 = (1 - sinlat) * (1 + sinlat)
+    cos2_a = (1 - sinlat_1) * (1 + sinlat_1)
+    ratio = cos2_a / cos2
+    return float(
+        theta_1
+        - theta_ref
+        * 0.5
+        * ross_num
+        / burg_num
+        * (
+            (2 - ross_num) * cos2
+            + cos2_a
+            * (2 * (1 - ross_num) * np.log(np.abs(ratio)) + ross_num * ratio - 2)
+        )
+    )
+
+
+def _unif_ro_rce_theta_diff_bouss(
+    sinlat: float,
+    sinlat_1: float,
+    theta_1: float,
+    theta_ref: float,
+    ross_num: float,
+    burg_num: float,
+    theta_rce_func: Callable[[float], float],
+) -> float:
+    """Difference between uniform-Ro and RCE depth-averaged potential temperatures.
+
+    At the cell edges, this difference is zero by construction.
+
+    """
+    return _theta_hat_unif_ro_bouss(
+        sinlat, sinlat_1, theta_1, theta_ref, ross_num, burg_num
+    ) - float(theta_rce_func(sinlat))
+
+
+def _cons_energy_integral_unif_ro_bouss(
+    sinlat_edge: float,
+    sinlat_1: float,
+    theta_1: float,
+    theta_ref: float,
+    ross_num: float,
+    burg_num: float,
+    theta_rce_func: Callable[[float], float],
+) -> float:
+    return float(
+        scipy.integrate.quad(
+            _unif_ro_rce_theta_diff_bouss,
+            sinlat_1,
+            sinlat_edge,
+            args=(sinlat_1, theta_1, theta_ref, ross_num, burg_num, theta_rce_func),
+        )[0]
+    )
+
+
+def _equal_area_model_unif_ro_bouss(
+    x: np.ndarray,
+    theta_ref: float,
+    ross_num: float,
+    burg_num: float,
+    theta_rce_func: Callable[[float], float],
+) -> np.ndarray:
+    """Matrix representation of the full-angle uniform-Ro equal-area model.
+
+    Parameters
+    ----------
+    x : length-4 array
+        Values correspond, in order, to:
+
+        - $\\sin\varphi_w$: sine of the poleward edge of the winter cell
+        - $\\sin\varphi_1$: sine of the cells' shared inner edge
+        - $\\sin\varphi_s$: sine of the poleward edge of the summer cell
+        - $\theta_1$: potential temperature at the cells' shared inner edge
+
+    """
+    sinlat_south, sinlat_1, sinlat_north, theta_1 = x
+    args = (sinlat_1, theta_1, theta_ref, ross_num, burg_num, theta_rce_func)
+    x0 = _unif_ro_rce_theta_diff_bouss(sinlat_south, *args)
+    x1 = _unif_ro_rce_theta_diff_bouss(sinlat_north, *args)
+    x2 = _cons_energy_integral_unif_ro_bouss(sinlat_south, *args)
+    x3 = _cons_energy_integral_unif_ro_bouss(sinlat_north, *args)
+    return np.array([x0, x1, x2, x3])
+
+
+def equal_area_unif_ro_bouss(
+    init_guess: Sequence[float] | np.ndarray,
+    ross_num: float,
+    burg_num: float,
+    theta_rce_func: Callable[[float], float],
+    theta_ref: float = THETA_REF,
+    *,
+    resid_tol: float = _RESID_TOL,
+    min_cell_width: float = _MIN_CELL_WIDTH,
+) -> np.ndarray:
+    """Full-angle, uniform-Rossby-number, Boussinesq equal-area model.
+
+    Generalizes ``equal_area_bouss`` from the angular-momentum-conserving
+    (AMC) wind, Ro = 1, to the wind of a meridionally uniform local Rossby
+    number, ``u = Ro * u_amc``, with no small-angle approximation.  The
+    circulation's depth-averaged potential temperature is the field in
+    full-angle gradient wind balance with that wind,
+    ``grad_bal.pot_temp_avg_unif_ro``.  As in Lindzen and Hou (1988), both
+    cells share the ascent latitude lat_1, and one Rossby number applies in
+    both.  The four equations are continuity with the RCE temperature at
+    each poleward edge, and a vanishing area-weighted integral of the
+    temperature minus the RCE temperature over each cell.
+
+    At full angle this field is not the AMC field scaled by Ro.  Of the two
+    terms in the balance ``f u + u**2 tan(lat) / a``, the Coriolis term
+    scales with Ro and the metric term with Ro**2, so the temperature drop
+    from the ascent latitude is Ro times its Coriolis part plus Ro**2 times
+    its metric part.  Scaling ``del_h_over_ro`` by Ro in
+    ``equal_area_bouss`` scales both parts by Ro, which is exact only at
+    Ro = 1 or in the small-angle limit, where the metric part is negligible.
+
+    For equatorial ascent, ``equal_area_unif_ro_bouss_eq_ascent`` solves the
+    same model more robustly, without an initial guess.
+
+    For ascent off the equator, start from a root at a nearby Rossby number,
+    beginning with the root of ``equal_area_bouss``, which is Ro = 1.  For
+    forcing peaking at 6 degrees with a thermal Rossby number of 0.1, a
+    solve started directly from that root failed at Ro = 0.6 and below, and
+    for forcing peaking at 10 degrees at Ro = 0.4 and below.  Lowering Ro in
+    steps of 0.05, with each guess extrapolated linearly from the two
+    previous roots, reached Ro = 0.05 in both cases.
+
+    Parameters
+    ----------
+    init_guess : array-like of length 4
+        Initial guess for [sin(lat_winter), sin(lat_1), sin(lat_summer),
+        theta_1].
+    ross_num : float
+        Uniform local Rossby number; 1 recovers the AMC model.  The model
+        is physically meaningful for 0 < Ro <= 1: above 1 the absolute
+        vorticity, f (1 - Ro), has the opposite sign to f, which is
+        inertially unstable.
+    burg_num : float
+        Planetary Burger number, g H / (Omega a)^2.
+    theta_rce_func : callable
+        Function of sin(latitude) returning the RCE depth-averaged
+        potential temperature (K).
+    theta_ref : float, optional
+        Reference potential temperature (K). Default: THETA_REF.
+    resid_tol : float, optional, keyword only
+        Largest accepted residual (K).  The two continuity residuals are
+        the circulation's minus the RCE depth-averaged potential
+        temperature at each poleward edge.  Each energy-integral residual
+        is divided by its cell's width in sin(latitude), floored at that of
+        a cell min_cell_width wide at the shared edge, which makes it the
+        area-weighted mean of that difference over the cell.  Default:
+        1e-3.
+    min_cell_width : float, optional, keyword only
+        Narrowest cell accepted without a re-solve (degrees latitude).  A
+        root with one cell narrower than this and the other wider is
+        re-solved from itself with a tight tolerance, and the re-solved
+        root is returned if it passes every other check, no edge moved by
+        more than a tenth of the narrow cell's width, and that cell is at
+        least 0.001 degrees wide.  Default: 0.5.
+
+    Returns
+    -------
+    numpy.ndarray of length 4
+        Solution array: [sin(lat_winter), sin(lat_1), sin(lat_summer),
+        theta_1].
+
+    Raises
+    ------
+    RuntimeError
+        If the solve fails: scipy reports non-convergence, the largest
+        residual exceeds ``resid_tol``, or evaluating the residuals raises
+        ValueError or ArithmeticError, as from ``theta_rce_func`` at an
+        iterate outside its domain.
+    CellEdgeError
+        A RuntimeError subclass, if the root solves the equations but its
+        edges do not bound two cells: an edge at or beyond a pole, the
+        edges not in the latitude order of ``init_guess``, or a cell
+        narrower than ``min_cell_width`` that the re-solve does not
+        confirm.  The no-circulation state, all three edges at one
+        latitude, is such a root.
+
+    See Also
+    --------
+    equal_area_bouss : The same model with the AMC wind.
+    grad_bal.pot_temp_avg_unif_ro : The circulation's temperature profile.
+    """
+    return _checked_root_solve(
+        _equal_area_model_unif_ro_bouss,
+        init_guess,
+        (theta_ref, ross_num, burg_num, theta_rce_func),
+        resid_tol=resid_tol,
+        min_cell_width=min_cell_width,
+    )
+
+
+def _unif_ro_eq_ascent_theta_eq(
+    sinlat_edge: float,
+    ross_num: float,
+    burg_num: float,
+    theta_rce_func: Callable[[float], float],
+    theta_ref: float,
+) -> float:
+    """Equatorial temperature making the uniform-Ro field meet RCE at the edge."""
+    change_to_edge = _theta_hat_unif_ro_bouss(
+        sinlat_edge, 0.0, 0.0, theta_ref, ross_num, burg_num
+    )
+    return float(theta_rce_func(sinlat_edge)) - change_to_edge
+
+
+def _unif_ro_eq_ascent_energy_resid(
+    sinlat_edge: float,
+    ross_num: float,
+    burg_num: float,
+    theta_rce_func: Callable[[float], float],
+    theta_ref: float,
+) -> float:
+    """Energy integral over one cell, as a function of its edge alone.
+
+    Continuity at the edge sets the equatorial temperature, which leaves
+    the energy integral a function of the edge.
+    """
+    theta_eq = _unif_ro_eq_ascent_theta_eq(
+        sinlat_edge, ross_num, burg_num, theta_rce_func, theta_ref
+    )
+    return _cons_energy_integral_unif_ro_bouss(
+        sinlat_edge, 0.0, theta_eq, theta_ref, ross_num, burg_num, theta_rce_func
+    )
+
+
+def equal_area_unif_ro_bouss_eq_ascent(
+    ross_num: float,
+    burg_num: float,
+    theta_rce_func: Callable[[float], float],
+    theta_ref: float = THETA_REF,
+    sinlat_bounds: tuple[float, float] = (1e-4, 1 - 1e-9),
+) -> np.ndarray:
+    """Full-angle uniform-Ro equal-area model with ascent at the equator.
+
+    The annual-mean case of ``equal_area_unif_ro_bouss``: ascent at the
+    equator and an RCE profile symmetric about it, so the two cells mirror
+    each other.  Continuity with the RCE temperature at the edge sets the
+    equatorial temperature, which reduces the model to one equation in the
+    edge, the vanishing area-weighted integral of the temperature minus
+    the RCE temperature from the equator to the edge.  That equation is
+    solved with Brent's method within ``sinlat_bounds``, so no initial
+    guess is needed.
+
+    In the small-angle limit, for the RCE profile
+    ``theta_ref * (1 + delta_h / 3 - delta_h * sin(lat)**2)``, the solution
+    approaches ``cell_edge_mean_ro`` and ``eq_pot_temp_mean_ro`` with their
+    ``burg_delh`` equal to ``burg_num * delta_h``.
+
+    Parameters
+    ----------
+    ross_num : float
+        Uniform local Rossby number; 1 recovers the AMC model.  The model
+        is physically meaningful for 0 < Ro <= 1: above 1 the absolute
+        vorticity, f (1 - Ro), has the opposite sign to f, which is
+        inertially unstable.
+    burg_num : float
+        Planetary Burger number, g H / (Omega a)^2.
+    theta_rce_func : callable
+        Function of sin(latitude) returning the RCE depth-averaged
+        potential temperature (K), symmetric about the equator.
+    theta_ref : float, optional
+        Reference potential temperature (K). Default: THETA_REF.
+    sinlat_bounds : tuple of two floats, optional
+        Interval of sin(latitude) searched for the cell edge. Default:
+        (1e-4, 1 - 1e-9), whose upper end lies 0.003 degrees from the pole.
+        For any Ro > 0 and an RCE profile with a bounded gradient, the
+        energy integral grows without bound toward the pole, so an edge
+        exists below the pole whenever the integral is negative at the
+        lower end.  At small Ro or slow rotation that edge can lie
+        poleward of 87 degrees.
+
+    Returns
+    -------
+    numpy.ndarray of length 2
+        Solution array: [sin(lat_edge), theta_eq], the sine of the poleward
+        edge of the Northern Hemisphere cell and the depth-averaged
+        potential temperature at the equator (K).  The Southern Hemisphere
+        edge is at -lat_edge.
+
+    Raises
+    ------
+    ValueError
+        If the energy integral does not change sign between the two ends
+        of ``sinlat_bounds``, or if the mirrored Southern Hemisphere cell
+        does not solve its two equations, which means ``theta_rce_func`` is
+        not symmetric about the equator: its continuity residual at
+        -lat_edge, or the area-weighted mean over it of the temperature
+        minus the RCE temperature, exceeds 1e-3 K, the default
+        ``resid_tol`` of the general solver.  Use
+        ``equal_area_unif_ro_bouss`` for such forcing.
+
+    See Also
+    --------
+    equal_area_unif_ro_bouss : The general case, with ascent off the
+        equator.
+    grad_bal.pot_temp_avg_unif_ro : The circulation's temperature profile,
+        with ``lat_ascent=0`` and ``pot_temp_ascent=theta_eq``.
+    """
+    sinlat_lo, sinlat_hi = sinlat_bounds
+    args = (ross_num, burg_num, theta_rce_func, theta_ref)
+    resid_lo = _unif_ro_eq_ascent_energy_resid(sinlat_lo, *args)
+    resid_hi = _unif_ro_eq_ascent_energy_resid(sinlat_hi, *args)
+    # Written so that a NaN residual also raises.
+    if not resid_lo * resid_hi < 0:
+        raise ValueError(
+            "the equal-area energy integral does not change sign between "
+            f"sin(lat) = {sinlat_lo} and {sinlat_hi} (residuals {resid_lo} "
+            f"and {resid_hi}); no cell edge in sinlat_bounds, which may be "
+            "widened if the edge could lie outside them"
+        )
+    sinlat_edge = float(
+        scipy.optimize.brentq(
+            _unif_ro_eq_ascent_energy_resid, sinlat_lo, sinlat_hi, args=args
+        )
+    )
+    theta_eq = _unif_ro_eq_ascent_theta_eq(sinlat_edge, *args)
+    # The Southern Hemisphere cell mirrors the northern one only for a
+    # symmetric profile, so check that it solves its own two equations.
+    south_args = (0.0, theta_eq, theta_ref, ross_num, burg_num, theta_rce_func)
+    continuity_south = _unif_ro_rce_theta_diff_bouss(-sinlat_edge, *south_args)
+    mean_diff_south = (
+        _cons_energy_integral_unif_ro_bouss(-sinlat_edge, *south_args) / sinlat_edge
+    )
+    # Written so that a NaN residual also raises.
+    if not max(abs(continuity_south), abs(mean_diff_south)) <= _RESID_TOL:
+        raise ValueError(
+            "theta_rce_func is not symmetric about the equator: the mirrored "
+            f"Southern Hemisphere cell, with its edge at sin(lat) = "
+            f"{-sinlat_edge}, has continuity residual {continuity_south} K and "
+            f"area-weighted mean temperature difference {mean_diff_south} K, "
+            f"beyond {_RESID_TOL:g} K; use equal_area_unif_ro_bouss"
+        )
+    return np.array([sinlat_edge, theta_eq])
 
 
 # Convective quasi-equilibrium atmosphere, general RCE profile
