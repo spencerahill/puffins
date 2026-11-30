@@ -1639,7 +1639,7 @@ ISSUE_BURG_DELH = (
 ISSUE_THETA_1 = ISSUE_THETA_REF * (1 + ISSUE_DELTA_H / 3)
 SINLAT_6 = float(np.sin(np.deg2rad(6.0)))
 
-# The five solvers from GOOD_GUESS, taking the two tolerance keywords.
+# The six solvers from GOOD_GUESS, taking the two tolerance keywords.
 _SOLVER_CALLS = [
     pytest.param(
         lambda **kw: equal_area_lh88(GOOD_GUESS, 0.0, THETA_REF, DELTA_H, 0.02, **kw),
@@ -1654,6 +1654,17 @@ _SOLVER_CALLS = [
             **kw,
         ),
         id="bouss",
+    ),
+    pytest.param(
+        lambda **kw: equal_area_unif_ro_bouss(
+            GOOD_GUESS,
+            0.5,
+            0.02 / DELTA_H,
+            _rce_lh88_func(0.0, THETA_REF, DELTA_H),
+            theta_ref=THETA_REF,
+            **kw,
+        ),
+        id="unif-ro-bouss",
     ),
     pytest.param(
         lambda **kw: equal_area_cqe(
@@ -2268,6 +2279,10 @@ class TestResidualErrorsBecomeRuntimeErrors:
             ["init_guess", "theta_ref", "del_h_over_ro", "_theta_rce_func"],
         ),
         (
+            "equal_area_unif_ro_bouss",
+            ["init_guess", "ross_num", "burg_num", "theta_rce_func", "theta_ref"],
+        ),
+        (
             "equal_area_cqe",
             [
                 "init_guess",
@@ -2299,7 +2314,8 @@ def test_tolerances_keyword_only_after_unchanged_positionals(
 ) -> None:
     """The positional parameters keep their v0.3.0 positions, so every
     positional call of v0.3.0 stays valid (#120), and the two tolerances
-    are keyword only."""
+    are keyword only.  equal_area_unif_ro_bouss, which is newer than
+    v0.3.0, is pinned to the signature it will first be released with."""
     params = inspect.signature(getattr(eq_area, name)).parameters.values()
     kinds = inspect.Parameter
     assert [p.name for p in params if p.kind is kinds.POSITIONAL_OR_KEYWORD] == (

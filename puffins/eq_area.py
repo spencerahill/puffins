@@ -1567,6 +1567,9 @@ def equal_area_unif_ro_bouss(
     burg_num: float,
     theta_rce_func: Callable[[float], float],
     theta_ref: float = THETA_REF,
+    *,
+    resid_tol: float = _RESID_TOL,
+    min_cell_width: float = _MIN_CELL_WIDTH,
 ) -> np.ndarray:
     """Full-angle, uniform-Rossby-number, Boussinesq equal-area model.
 
@@ -1606,12 +1609,42 @@ def equal_area_unif_ro_bouss(
         potential temperature (K).
     theta_ref : float, optional
         Reference potential temperature (K). Default: THETA_REF.
+    resid_tol : float, optional, keyword only
+        Largest accepted residual (K).  The two continuity residuals are
+        the circulation's minus the RCE depth-averaged potential
+        temperature at each poleward edge.  Each energy-integral residual
+        is divided by its cell's width in sin(latitude), floored at that of
+        a cell min_cell_width wide at the shared edge, which makes it the
+        area-weighted mean of that difference over the cell.  Default:
+        1e-3.
+    min_cell_width : float, optional, keyword only
+        Narrowest cell accepted without a re-solve (degrees latitude).  A
+        root with one cell narrower than this and the other wider is
+        re-solved from itself with a tight tolerance, and the re-solved
+        root is returned if it passes every other check, no edge moved by
+        more than a tenth of the narrow cell's width, and that cell is at
+        least 0.001 degrees wide.  Default: 0.5.
 
     Returns
     -------
     numpy.ndarray of length 4
         Solution array: [sin(lat_winter), sin(lat_1), sin(lat_summer),
         theta_1].
+
+    Raises
+    ------
+    RuntimeError
+        If the solve fails: scipy reports non-convergence, the largest
+        residual exceeds ``resid_tol``, or evaluating the residuals raises
+        ValueError or ArithmeticError, as from ``theta_rce_func`` at an
+        iterate outside its domain.
+    CellEdgeError
+        A RuntimeError subclass, if the root solves the equations but its
+        edges do not bound two cells: an edge at or beyond a pole, the
+        edges not in the latitude order of ``init_guess``, or a cell
+        narrower than ``min_cell_width`` that the re-solve does not
+        confirm.  The no-circulation state, all three edges at one
+        latitude, is such a root.
 
     See Also
     --------
@@ -1622,6 +1655,8 @@ def equal_area_unif_ro_bouss(
         _equal_area_model_unif_ro_bouss,
         init_guess,
         (theta_ref, ross_num, burg_num, theta_rce_func),
+        resid_tol=resid_tol,
+        min_cell_width=min_cell_width,
     )
 
 
