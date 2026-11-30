@@ -151,15 +151,27 @@ def pot_temp_avg_unif_ro_small_ang(
     radius: float = RAD_EARTH,
     grav: float = GRAV_EARTH,
 ) -> ArrayLike:
-    """Small-angle approx for pot. temp. in balance w/ fixed-Ro u wind."""
+    """Small-angle limit of ``pot_temp_avg_unif_ro``, for any ascent latitude.
+
+    ``pot_temp_ascent - theta_ref * Ro / (2 Bu) * (lat**2 - lat_ascent**2)**2``,
+    with both latitudes given in degrees and squared in radians.  This is
+    the leading term of the full-angle field when both latitudes are small,
+    from the balance ``f u = -(g H / (a theta_ref)) d(theta)/d(lat)`` with
+    ``u = Ro * Omega * a * (lat**2 - lat_ascent**2)``.  With
+    ``lat_ascent = 0`` it equals ``pot_temp_avg_unif_ro_small_ang_eq_ascent``.
+
+    If ``burg_num`` is given it overrides the planetary Burger number
+    ``g H / (Omega a)**2`` computed from ``grav``, ``height``, ``rot_rate``,
+    and ``radius``.
+    """
     if burg_num is None:
         burg_num = plan_burg_num(height, grav, rot_rate, radius)
-    prefactor = 0.5 * ross_num / burg_num
-    lat_sq = lat**2
-    lata_sq = lat_ascent**2
-    return pot_temp_ascent - theta_ref * prefactor * (
-        (2 - ross_num) * (1 - lat_sq)
-        + (1 - lata_sq) * (ross_num * (1 - lat_sq) / (1 - lata_sq) - 2)
+    lat_sq = np.deg2rad(lat) ** 2
+    lata_sq = np.deg2rad(lat_ascent) ** 2
+    return cast(
+        ArrayLike,
+        pot_temp_ascent
+        - theta_ref * 0.5 * ross_num / burg_num * (lat_sq - lata_sq) ** 2,
     )
 
 

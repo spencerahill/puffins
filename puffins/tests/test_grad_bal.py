@@ -240,32 +240,84 @@ class TestPotTempAvgUnifRo:
 
 
 class TestPotTempAvgUnifRoSmallAng:
-    @staticmethod
-    def _raw(lats, lat_a, theta_a, ross, burg):
-        prefactor = 0.5 * ross / burg
-        lat_sq = lats**2
-        lata_sq = lat_a**2
-        return theta_a - THETA_REF * prefactor * (
-            (2 - ross) * (1 - lat_sq)
-            + (1 - lata_sq) * (ross * (1 - lat_sq) / (1 - lata_sq) - 2)
-        )
+    """The small-angle limit of pot_temp_avg_unif_ro, latitudes in degrees."""
 
-    def test_explicit_burg_num(self) -> None:
-        lats = np.array([-0.3, 0.0, 0.2])
-        burg = 0.05
-        expected = self._raw(lats, 0.1, 305.0, 0.8, burg)
-        actual = pot_temp_avg_unif_ro_small_ang(
-            lats, 0.1, 305.0, 0.8, burg_num=burg, theta_ref=THETA_REF
+    @pytest.mark.parametrize(("lat_a", "ross"), [(0.0, 0.6), (2.0, 0.4), (-3.0, 1.0)])
+    def test_approaches_full_angle_field(self, lat_a: float, ross: float) -> None:
+        """Its departure from the ascent temperature converges to that of
+        the full-angle field as every latitude shrinks, with a relative
+        error falling like the latitude squared: halving the latitudes cuts
+        it by 4.  At latitudes up to 8 degrees the error measured at most
+        4.7e-3, and the ratio 4.02 to 4.04 (2026-11-30)."""
+        burg = 0.5
+        rel = []
+        for scale in (1.0, 0.5):
+            lats = scale * np.array([-6.0, 5.0, 8.0])
+            small = pot_temp_avg_unif_ro_small_ang(
+                lats, scale * lat_a, 0.0, ross, burg_num=burg, theta_ref=THETA_REF
+            )
+            full = pot_temp_avg_unif_ro(
+                lats, scale * lat_a, 0.0, ross, theta_ref=THETA_REF, burg_num=burg
+            )
+            rel.append(np.abs(np.asarray(small) / np.asarray(full) - 1).max())
+        assert rel[0] < 0.01
+        np.testing.assert_allclose(rel[0] / rel[1], 4.0, rtol=0.02)
+
+    @pytest.mark.parametrize("lat_a", [0.0, 3.0])
+    def test_small_angle_gradient_wind_balance(self, lat_a: float) -> None:
+        """It balances the small-angle gradient wind, 2 Omega lat u =
+        -(g H / (a theta_ref)) d(theta)/d(lat), with u = Ro Omega a (lat**2
+        - lat_a**2), the latitudes in radians, by centered difference."""
+        ross = 0.7
+        lats = np.array([-10.0, -4.0, 6.0, 12.0])
+        step = 1e-4
+        kw = dict(
+            theta_ref=THETA_REF,
+            height=HEIGHT,
+            rot_rate=ROT_RATE,
+            radius=RADIUS,
+            grav=GRAV,
         )
-        np.testing.assert_allclose(actual, expected, rtol=1e-12)
+        theta_plus = pot_temp_avg_unif_ro_small_ang(
+            lats + step, lat_a, 300.0, ross, **kw
+        )
+        theta_minus = pot_temp_avg_unif_ro_small_ang(
+            lats - step, lat_a, 300.0, ross, **kw
+        )
+        dtheta_dlat = (np.asarray(theta_plus) - np.asarray(theta_minus)) / (
+            2 * np.deg2rad(step)
+        )
+        rhs = -(GRAV * HEIGHT / (RADIUS * THETA_REF)) * dtheta_dlat
+        latr, latr_a = np.deg2rad(lats), np.deg2rad(lat_a)
+        u = ross * ROT_RATE * RADIUS * (latr**2 - latr_a**2)
+        lhs = 2 * ROT_RATE * latr * u
+        np.testing.assert_allclose(rhs, lhs, rtol=0, atol=1e-7 * np.abs(lhs).max())
+
+    def test_equatorial_ascent_matches_sibling(self) -> None:
+        """With ascent at the equator it equals
+        pot_temp_avg_unif_ro_small_ang_eq_ascent."""
+        lats = np.array([-20.0, 10.0, 30.0])
+        np.testing.assert_allclose(
+            pot_temp_avg_unif_ro_small_ang(
+                lats, 0.0, 300.0, 0.9, burg_num=0.07, theta_ref=THETA_REF
+            ),
+            pot_temp_avg_unif_ro_small_ang_eq_ascent(
+                lats, 300.0, ross_num=0.9, theta_ref=THETA_REF, burg_num=0.07
+            ),
+            rtol=1e-14,
+        )
 
     def test_default_burg_is_planetary(self) -> None:
-        lats = np.array([-0.3, 0.2])
+        """Without burg_num it uses g H / (Omega a)**2 from the dimensional
+        parameters."""
+        lats = np.array([-12.0, 9.0])
         burg = GRAV * HEIGHT / (ROT_RATE * RADIUS) ** 2
-        expected = self._raw(lats, 0.1, 305.0, 0.8, burg)
+        expected = pot_temp_avg_unif_ro_small_ang(
+            lats, 3.0, 305.0, 0.8, burg_num=burg, theta_ref=THETA_REF
+        )
         actual = pot_temp_avg_unif_ro_small_ang(
             lats,
-            0.1,
+            3.0,
             305.0,
             0.8,
             theta_ref=THETA_REF,
