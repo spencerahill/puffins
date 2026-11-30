@@ -1589,8 +1589,8 @@ def equal_area_unif_ro_bouss(
     scales with Ro and the metric term with Ro**2, so the temperature drop
     from the ascent latitude is Ro times its Coriolis part plus Ro**2 times
     its metric part.  Scaling ``del_h_over_ro`` by Ro in
-    ``equal_area_bouss`` scales both parts by Ro, which is exact only in the
-    small-angle limit, where the metric part is negligible.
+    ``equal_area_bouss`` scales both parts by Ro, which is exact only at
+    Ro = 1 or in the small-angle limit, where the metric part is negligible.
 
     For equatorial ascent, ``equal_area_unif_ro_bouss_eq_ascent`` solves the
     same model more robustly, without an initial guess.
@@ -1601,7 +1601,10 @@ def equal_area_unif_ro_bouss(
         Initial guess for [sin(lat_winter), sin(lat_1), sin(lat_summer),
         theta_1].
     ross_num : float
-        Uniform local Rossby number, positive; 1 recovers the AMC model.
+        Uniform local Rossby number; 1 recovers the AMC model.  The model
+        is physically meaningful for 0 < Ro <= 1: above 1 the absolute
+        vorticity, f (1 - Ro), has the opposite sign to f, which is
+        inertially unstable.
     burg_num : float
         Planetary Burger number, g H / (Omega a)^2.
     theta_rce_func : callable
@@ -1668,10 +1671,10 @@ def _unif_ro_eq_ascent_theta_eq(
     theta_ref: float,
 ) -> float:
     """Equatorial temperature making the uniform-Ro field meet RCE at the edge."""
-    drop_to_edge = _theta_hat_unif_ro_bouss(
+    change_to_edge = _theta_hat_unif_ro_bouss(
         sinlat_edge, 0.0, 0.0, theta_ref, ross_num, burg_num
     )
-    return float(theta_rce_func(sinlat_edge)) - drop_to_edge
+    return float(theta_rce_func(sinlat_edge)) - change_to_edge
 
 
 def _unif_ro_eq_ascent_energy_resid(
@@ -1699,7 +1702,7 @@ def equal_area_unif_ro_bouss_eq_ascent(
     burg_num: float,
     theta_rce_func: Callable[[float], float],
     theta_ref: float = THETA_REF,
-    sinlat_bounds: tuple[float, float] = (1e-4, 0.999),
+    sinlat_bounds: tuple[float, float] = (1e-4, 1 - 1e-9),
 ) -> np.ndarray:
     """Full-angle uniform-Ro equal-area model with ascent at the equator.
 
@@ -1712,14 +1715,18 @@ def equal_area_unif_ro_bouss_eq_ascent(
     solved with Brent's method within ``sinlat_bounds``, so no initial
     guess is needed.
 
-    In the small-angle limit the solution approaches ``cell_edge_mean_ro``
-    and ``eq_pot_temp_mean_ro``, given an RCE profile with the same
-    small-angle form.
+    In the small-angle limit, for the RCE profile
+    ``theta_ref * (1 + delta_h / 3 - delta_h * sin(lat)**2)``, the solution
+    approaches ``cell_edge_mean_ro`` and ``eq_pot_temp_mean_ro`` with their
+    ``burg_delh`` equal to ``burg_num * delta_h``.
 
     Parameters
     ----------
     ross_num : float
-        Uniform local Rossby number, positive; 1 recovers the AMC model.
+        Uniform local Rossby number; 1 recovers the AMC model.  The model
+        is physically meaningful for 0 < Ro <= 1: above 1 the absolute
+        vorticity, f (1 - Ro), has the opposite sign to f, which is
+        inertially unstable.
     burg_num : float
         Planetary Burger number, g H / (Omega a)^2.
     theta_rce_func : callable
@@ -1729,7 +1736,12 @@ def equal_area_unif_ro_bouss_eq_ascent(
         Reference potential temperature (K). Default: THETA_REF.
     sinlat_bounds : tuple of two floats, optional
         Interval of sin(latitude) searched for the cell edge. Default:
-        (1e-4, 0.999).
+        (1e-4, 1 - 1e-9), whose upper end lies 0.003 degrees from the pole.
+        For any Ro > 0 and an RCE profile with a bounded gradient, the
+        energy integral grows without bound toward the pole, so an edge
+        exists below the pole whenever the integral is negative at the
+        lower end.  At small Ro or slow rotation that edge can lie
+        poleward of 87 degrees.
 
     Returns
     -------
@@ -1761,7 +1773,8 @@ def equal_area_unif_ro_bouss_eq_ascent(
         raise ValueError(
             "the equal-area energy integral does not change sign between "
             f"sin(lat) = {sinlat_lo} and {sinlat_hi} (residuals {resid_lo} "
-            f"and {resid_hi}); no cell edge in sinlat_bounds"
+            f"and {resid_hi}); no cell edge in sinlat_bounds, which may be "
+            "widened if the edge could lie outside them"
         )
     sinlat_edge = float(
         scipy.optimize.brentq(

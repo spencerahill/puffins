@@ -179,7 +179,7 @@ def _edge_unif_ro_full_angle_raw(ro: float, therm: float) -> float:
             - _int_g_unif_ro_raw(s, ro)
         )
 
-    return float(scipy.optimize.brentq(_resid, 1e-3, 0.999, xtol=1e-15, rtol=1e-15))
+    return float(scipy.optimize.brentq(_resid, 1e-3, 1 - 1e-9, xtol=1e-15, rtol=1e-15))
 
 
 def _theta_unif_ro_raw(
@@ -203,6 +203,49 @@ def _theta_unif_ro_raw(
             (2 - ro) * cos2
             + cos2_a * (2 * (1 - ro) * np.log(cos2_a / cos2) + ro * cos2_a / cos2 - 2)
         )
+    )
+
+
+def _int_theta_unif_ro_raw(
+    sinlat: float,
+    sinlat_1: float,
+    theta_1: float,
+    ro: float,
+    burg: float,
+    theta_ref: float,
+) -> float:
+    """Closed-form antiderivative of _theta_unif_ro_raw over sin(latitude).
+
+    In cos^2 the field is a sum of cos^2, ln(cos^2) and 1/cos^2 terms,
+    whose integrals over s = sin(lat) are s - s^3/3,
+    (1 + s) ln(1 + s) - (1 - s) ln(1 - s) - 2 s, and artanh(s).
+    """
+    s = sinlat
+    cos2_a = 1 - sinlat_1**2
+    int_log_cos2 = (1 + s) * np.log1p(s) - (1 - s) * np.log1p(-s) - 2 * s
+    return float(
+        theta_1 * s
+        - theta_ref
+        * ro
+        / (2 * burg)
+        * (
+            (2 - ro) * (s - s**3 / 3)
+            + cos2_a
+            * (
+                2 * (1 - ro) * (s * np.log(cos2_a) - int_log_cos2)
+                + ro * cos2_a * np.arctanh(s)
+                - 2 * s
+            )
+        )
+    )
+
+
+def _int_rce_lh88_raw(
+    sinlat: float, sinlat_0: float, theta_ref: float, delta_h: float
+) -> float:
+    """Closed-form antiderivative of _rce_lh88_func over sin(latitude)."""
+    return theta_ref * (
+        (1 + delta_h / 3) * sinlat - delta_h * (sinlat - sinlat_0) ** 3 / 3
     )
 
 
@@ -1329,6 +1372,32 @@ class TestEqualAreaUnifRoBoussEqAscent:
                 sinlat_bounds=(1.1 * default[0], 0.999),
             )
 
+    @pytest.mark.parametrize(("ro", "therm"), [(0.3, 100.0), (0.05, 2.0)])
+    def test_finds_edges_within_three_degrees_of_the_pole(
+        self, ro: float, therm: float
+    ) -> None:
+        """With the default sinlat_bounds the edge is found poleward of
+        sin(lat) = 0.999, about 87.4 degrees, here at 88.5 and 88.05
+        degrees, and matches the closed-form edge equation."""
+        sinlat_edge = equal_area_unif_ro_bouss_eq_ascent(
+            ro,
+            therm / DELTA_H,
+            _rce_lh88_func(0.0, THETA_REF, DELTA_H),
+            theta_ref=THETA_REF,
+        )[0]
+        assert sinlat_edge > 0.999
+        np.testing.assert_allclose(
+            sinlat_edge, _edge_unif_ro_full_angle_raw(ro, therm), rtol=1e-10
+        )
+
+    @_IGNORE_QUAD_WARNINGS
+    def test_nan_rce_raises(self) -> None:
+        """A NaN energy integral fails the bracket check itself."""
+        with pytest.raises(ValueError, match="does not change sign"):
+            equal_area_unif_ro_bouss_eq_ascent(
+                0.5, 0.05 / DELTA_H, lambda sinlat: np.nan, theta_ref=THETA_REF
+            )
+
     def test_raises_for_rce_increasing_poleward(self) -> None:
         """A forcing warmer at the poles than at the equator has no cell."""
 
@@ -1348,7 +1417,13 @@ class TestEqualAreaUnifRoBouss:
 
     def test_symmetric_forcing_matches_eq_ascent(self) -> None:
         """Equatorial forcing gives mirror-image cells sharing the equator
-        as their inner edge, matching the equatorial-ascent solver."""
+        as their inner edge, matching the equatorial-ascent solver.
+
+        The general solver stops at scipy's default relative step, 1.5e-8,
+        so the tolerances allow for it: from guesses near this one the
+        agreement measured up to 6.2e-8 (2026-11-30).  Here a 1% error in
+        burg_num moves the edges by 1.7e-3 in sin(latitude) and theta_eq
+        by 0.025 K."""
         ro, burg = 0.5, 0.05 / DELTA_H
         rce = _rce_lh88_func(0.0, THETA_REF, DELTA_H)
         sinlat_edge, theta_eq = equal_area_unif_ro_bouss_eq_ascent(
@@ -1357,7 +1432,25 @@ class TestEqualAreaUnifRoBouss:
         init = [-0.9 * sinlat_edge, 0.02, 1.1 * sinlat_edge, theta_eq + 1.0]
         sol = equal_area_unif_ro_bouss(init, ro, burg, rce, theta_ref=THETA_REF)
         np.testing.assert_allclose(
-            sol, [-sinlat_edge, 0.0, sinlat_edge, theta_eq], rtol=0, atol=1e-8
+            sol[:3], [-sinlat_edge, 0.0, sinlat_edge], rtol=0, atol=1e-7
+        )
+        np.testing.assert_allclose(sol[3], theta_eq, rtol=0, atol=1e-6)
+
+    def test_southern_ascent_mirrors_northern(self) -> None:
+        """Forcing peaking at 6 S gives the mirror image of the solution for
+        forcing peaking at 6 N, with ascent south of the equator."""
+        ro, burg = 0.8, 0.1 / DELTA_H
+        sinlat_0 = np.sin(np.deg2rad(6.0))
+        init = [-0.5, 0.25, 0.55, THETA_REF * (1 + DELTA_H / 3)]
+        rce_n = _rce_lh88_func(sinlat_0, THETA_REF, DELTA_H)
+        rce_s = _rce_lh88_func(-sinlat_0, THETA_REF, DELTA_H)
+        amc = equal_area_bouss(init, THETA_REF, 1 / burg, rce_n)
+        sol_n = equal_area_unif_ro_bouss(amc, ro, burg, rce_n, theta_ref=THETA_REF)
+        guess_s = [-amc[2], -amc[1], -amc[0], amc[3]]
+        sol_s = equal_area_unif_ro_bouss(guess_s, ro, burg, rce_s, theta_ref=THETA_REF)
+        assert sol_s[1] < 0
+        np.testing.assert_allclose(
+            sol_s, [-sol_n[2], -sol_n[1], -sol_n[0], sol_n[3]], rtol=0, atol=1e-7
         )
 
     def test_unit_ro_matches_equal_area_bouss_off_equator(self) -> None:
@@ -1369,36 +1462,43 @@ class TestEqualAreaUnifRoBouss:
         sol = equal_area_unif_ro_bouss(init, 1.0, burg, rce, theta_ref=THETA_REF)
         np.testing.assert_allclose(sol, sol_amc, rtol=0, atol=1e-9)
 
-    def test_off_equator_constraints_and_anchor(self) -> None:
-        """At Ro = 0.8 and forcing peaking at 6 degrees, the solution meets
-        all four equal-area constraints, evaluated with an independent
-        reconstruction of the temperature field, and lies poleward of the
-        AMC solution at every edge."""
+    def test_off_equator_matches_closed_form_system(self) -> None:
+        """At Ro = 0.8 and forcing peaking at 6 degrees, the solution is the
+        root of the four equal-area equations written in closed form, with
+        the field and both energy integrals built in raw numpy and solved
+        by Levenberg-Marquardt, and it lies poleward of the AMC solution at
+        every edge.  The two roots agreed to 5.7e-10 in sin(latitude) and
+        2.0e-9 K (2026-11-30)."""
         ro, burg = 0.8, 0.1 / DELTA_H
         sinlat_0 = np.sin(np.deg2rad(6.0))
         rce = _rce_lh88_func(sinlat_0, THETA_REF, DELTA_H)
         init = [-0.5, 0.25, 0.55, THETA_REF * (1 + DELTA_H / 3)]
         sol_amc = equal_area_bouss(init, THETA_REF, 1 / burg, rce)
         sol = equal_area_unif_ro_bouss(sol_amc, ro, burg, rce, theta_ref=THETA_REF)
-        sinlat_s, sinlat_1, sinlat_n, theta_1 = sol
 
-        def _diff(s: float) -> float:
-            theta = _theta_unif_ro_raw(s, sinlat_1, theta_1, ro, burg, THETA_REF)
-            return theta - rce(s)
+        def _closed_form(x: np.ndarray) -> list[float]:
+            s_s, s_1, s_n, theta_1 = x
 
-        scale = abs(_diff(sinlat_1))
-        for edge in (sinlat_s, sinlat_n):
-            assert abs(_diff(edge)) < 1e-6 * scale
-            integral = scipy.integrate.quad(_diff, sinlat_1, edge, epsabs=1e-12)[0]
-            assert abs(integral) < 1e-6 * scale * abs(edge - sinlat_1)
-        assert sinlat_s < sol_amc[0]
-        assert sinlat_1 > sol_amc[1]
-        assert sinlat_n > sol_amc[2]
-        # Anchors from a converged solve (residuals ~4e-8), 2026-11-07.
-        np.testing.assert_allclose(
-            np.rad2deg(np.arcsin(sol[:3])), [-38.5356, 20.5161, 28.8791], atol=2e-3
+            def _int_diff(s: float) -> float:
+                return _int_theta_unif_ro_raw(
+                    s, s_1, theta_1, ro, burg, THETA_REF
+                ) - _int_rce_lh88_raw(s, sinlat_0, THETA_REF, DELTA_H)
+
+            return [
+                _theta_unif_ro_raw(s_s, s_1, theta_1, ro, burg, THETA_REF) - rce(s_s),
+                _theta_unif_ro_raw(s_n, s_1, theta_1, ro, burg, THETA_REF) - rce(s_n),
+                _int_diff(s_s) - _int_diff(s_1),
+                _int_diff(s_n) - _int_diff(s_1),
+            ]
+
+        ref = scipy.optimize.root(
+            _closed_form, sol_amc, method="lm", options={"xtol": 1e-15}
         )
-        np.testing.assert_allclose(theta_1, 357.8478, atol=2e-3)
+        assert np.abs(ref.fun).max() < 1e-10
+        np.testing.assert_allclose(sol, ref.x, rtol=0, atol=1e-6)
+        assert sol[0] < sol_amc[0]
+        assert sol[1] > sol_amc[1]
+        assert sol[2] > sol_amc[2]
 
 
 @_IGNORE_QUAD_WARNINGS
