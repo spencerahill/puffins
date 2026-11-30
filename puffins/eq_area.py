@@ -1479,17 +1479,28 @@ def _theta_hat_unif_ro_bouss(
 ) -> float:
     """Depth-averaged potential temperature balancing the uniform-Ro wind.
 
-    The full-angle field of ``grad_bal.pot_temp_avg_unif_ro`` as a function
-    of sin(latitude), equal to ``theta_1`` at ``sinlat_1``.
+    The full-angle field of ``grad_bal.pot_temp_avg_unif_ro``, equal to
+    ``theta_1`` at ``sinlat_1``, computed from sin(latitude) directly rather
+    than through degrees.  Through degrees, ``arcsin`` makes the field NaN
+    wherever the root solver's trial step passes a pole, which ends the
+    solve; here the log term takes the magnitude of its argument, so the
+    field stays finite there, and ``_checked_root_solve`` still rejects any
+    root with an edge at or beyond a pole.  cos(lat)**2 is computed as
+    ``(1 - sin) * (1 + sin)``, which keeps its precision near the poles.
     """
+    cos2 = (1 - sinlat) * (1 + sinlat)
+    cos2_a = (1 - sinlat_1) * (1 + sinlat_1)
+    ratio = cos2_a / cos2
     return float(
-        pot_temp_avg_unif_ro(
-            sin2deg(sinlat),
-            sin2deg(sinlat_1),
-            theta_1,
-            ross_num,
-            theta_ref=theta_ref,
-            burg_num=burg_num,
+        theta_1
+        - theta_ref
+        * 0.5
+        * ross_num
+        / burg_num
+        * (
+            (2 - ross_num) * cos2
+            + cos2_a
+            * (2 * (1 - ross_num) * np.log(np.abs(ratio)) + ross_num * ratio - 2)
         )
     )
 
@@ -1594,6 +1605,14 @@ def equal_area_unif_ro_bouss(
 
     For equatorial ascent, ``equal_area_unif_ro_bouss_eq_ascent`` solves the
     same model more robustly, without an initial guess.
+
+    For ascent off the equator, start from a root at a nearby Rossby number,
+    beginning with the root of ``equal_area_bouss``, which is Ro = 1.  For
+    forcing peaking at 6 degrees with a thermal Rossby number of 0.1, a
+    solve started directly from that root failed at Ro = 0.6 and below, and
+    for forcing peaking at 10 degrees at Ro = 0.4 and below.  Lowering Ro in
+    steps of 0.05, with each guess extrapolated linearly from the two
+    previous roots, reached Ro = 0.05 in both cases.
 
     Parameters
     ----------
@@ -1755,7 +1774,13 @@ def equal_area_unif_ro_bouss_eq_ascent(
     ------
     ValueError
         If the energy integral does not change sign between the two ends
-        of ``sinlat_bounds``.
+        of ``sinlat_bounds``, or if the mirrored Southern Hemisphere cell
+        does not solve its two equations, which means ``theta_rce_func`` is
+        not symmetric about the equator: its continuity residual at
+        -lat_edge, or the area-weighted mean over it of the temperature
+        minus the RCE temperature, exceeds 1e-3 K, the default
+        ``resid_tol`` of the general solver.  Use
+        ``equal_area_unif_ro_bouss`` for such forcing.
 
     See Also
     --------
@@ -1782,6 +1807,22 @@ def equal_area_unif_ro_bouss_eq_ascent(
         )
     )
     theta_eq = _unif_ro_eq_ascent_theta_eq(sinlat_edge, *args)
+    # The Southern Hemisphere cell mirrors the northern one only for a
+    # symmetric profile, so check that it solves its own two equations.
+    south_args = (0.0, theta_eq, theta_ref, ross_num, burg_num, theta_rce_func)
+    continuity_south = _unif_ro_rce_theta_diff_bouss(-sinlat_edge, *south_args)
+    mean_diff_south = (
+        _cons_energy_integral_unif_ro_bouss(-sinlat_edge, *south_args) / sinlat_edge
+    )
+    # Written so that a NaN residual also raises.
+    if not max(abs(continuity_south), abs(mean_diff_south)) <= _RESID_TOL:
+        raise ValueError(
+            "theta_rce_func is not symmetric about the equator: the mirrored "
+            f"Southern Hemisphere cell, with its edge at sin(lat) = "
+            f"{-sinlat_edge}, has continuity residual {continuity_south} K and "
+            f"area-weighted mean temperature difference {mean_diff_south} K, "
+            f"beyond {_RESID_TOL:g} K; use equal_area_unif_ro_bouss"
+        )
     return np.array([sinlat_edge, theta_eq])
 
 

@@ -36,6 +36,7 @@ from puffins.eq_area import (
     _equal_area_model_cqe,
     _lh88_model,
     _lh88_model_fixed_tt,
+    _theta_hat_unif_ro_bouss,
     cell_edge_lin_ro_lata0_approx,
     cell_edge_lin_ro_lata0_full,
     cell_edge_mean_ro,
@@ -54,6 +55,7 @@ from puffins.eq_area import (
     pot_temp_mean_ro,
     u_sfc_mean_ro,
 )
+from puffins.grad_bal import pot_temp_avg_unif_ro
 
 # ---------------------------------------------------------------------------
 # Explicit test parameters (never rely on module defaults).
@@ -247,6 +249,29 @@ def _int_rce_lh88_raw(
     return theta_ref * (
         (1 + delta_h / 3) * sinlat - delta_h * (sinlat - sinlat_0) ** 3 / 3
     )
+
+
+def _unif_ro_closed_form_resid(
+    x: Sequence[float] | np.ndarray, ro: float, burg: float, sinlat_0: float
+) -> list[float]:
+    """The four full-angle uniform-Ro equal-area residuals for the LH88 RCE
+    profile peaking at sinlat_0, from the closed forms above: continuity at
+    each poleward edge (K), then each cell's energy integral (K times
+    sin(latitude))."""
+    s_s, s_1, s_n, theta_1 = x
+    rce = _rce_lh88_func(sinlat_0, THETA_REF, DELTA_H)
+
+    def _int_diff(s: float) -> float:
+        return _int_theta_unif_ro_raw(
+            s, s_1, theta_1, ro, burg, THETA_REF
+        ) - _int_rce_lh88_raw(s, sinlat_0, THETA_REF, DELTA_H)
+
+    return [
+        _theta_unif_ro_raw(s_s, s_1, theta_1, ro, burg, THETA_REF) - rce(s_s),
+        _theta_unif_ro_raw(s_n, s_1, theta_1, ro, burg, THETA_REF) - rce(s_n),
+        _int_diff(s_s) - _int_diff(s_1),
+        _int_diff(s_n) - _int_diff(s_1),
+    ]
 
 
 def _fake_failed_root(*args: object, **kwargs: object) -> types.SimpleNamespace:
@@ -1398,6 +1423,56 @@ class TestEqualAreaUnifRoBoussEqAscent:
                 0.5, 0.05 / DELTA_H, lambda sinlat: np.nan, theta_ref=THETA_REF
             )
 
+    @pytest.mark.parametrize(
+        ("case", "amp", "raises"),
+        [
+            ("peak at 6 S", None, True),
+            ("continuity only", 1e-2, True),
+            ("energy only", 1e-2, True),
+            ("continuity only", 1e-4, False),
+        ],
+    )
+    def test_asymmetric_rce(self, case: str, amp: float | None, raises: bool) -> None:
+        """Forcing not symmetric about the equator raises when the mirrored
+        southern cell misses either of its two equations by more than 1e-3
+        K, and passes below that.  Each bump of amplitude amp (K) is applied
+        south of the equator only, so the northern solution is unchanged.
+        The continuity-only bump, amp x (2 + 3 x) with x = sin(lat) /
+        sin(edge), equals amp at the mirrored edge and integrates to zero
+        over the southern cell; the energy-only bump, amp (x**2 - 1),
+        vanishes at that edge and averages -2 amp / 3 over the cell."""
+        ro, burg = 0.5, 0.05 / DELTA_H
+        rce_sym = _rce_lh88_func(0.0, THETA_REF, DELTA_H)
+        edge = equal_area_unif_ro_bouss_eq_ascent(
+            ro, burg, rce_sym, theta_ref=THETA_REF
+        )[0]
+
+        def _rce_bumped(sinlat: float) -> float:
+            x = sinlat / edge
+            bump = 0.0
+            if sinlat < 0 and amp is not None:
+                bump = amp * (
+                    x * (2 + 3 * x) if case == "continuity only" else x**2 - 1
+                )
+            return rce_sym(sinlat) + bump
+
+        rce = (
+            _rce_lh88_func(-np.sin(np.deg2rad(6.0)), THETA_REF, DELTA_H)
+            if case == "peak at 6 S"
+            else _rce_bumped
+        )
+        if raises:
+            with pytest.raises(ValueError, match="not symmetric"):
+                equal_area_unif_ro_bouss_eq_ascent(ro, burg, rce, theta_ref=THETA_REF)
+        else:
+            np.testing.assert_allclose(
+                equal_area_unif_ro_bouss_eq_ascent(ro, burg, rce, theta_ref=THETA_REF)[
+                    0
+                ],
+                edge,
+                rtol=1e-12,
+            )
+
     def test_raises_for_rce_increasing_poleward(self) -> None:
         """A forcing warmer at the poles than at the equator has no cell."""
 
@@ -1475,30 +1550,84 @@ class TestEqualAreaUnifRoBouss:
         init = [-0.5, 0.25, 0.55, THETA_REF * (1 + DELTA_H / 3)]
         sol_amc = equal_area_bouss(init, THETA_REF, 1 / burg, rce)
         sol = equal_area_unif_ro_bouss(sol_amc, ro, burg, rce, theta_ref=THETA_REF)
-
-        def _closed_form(x: np.ndarray) -> list[float]:
-            s_s, s_1, s_n, theta_1 = x
-
-            def _int_diff(s: float) -> float:
-                return _int_theta_unif_ro_raw(
-                    s, s_1, theta_1, ro, burg, THETA_REF
-                ) - _int_rce_lh88_raw(s, sinlat_0, THETA_REF, DELTA_H)
-
-            return [
-                _theta_unif_ro_raw(s_s, s_1, theta_1, ro, burg, THETA_REF) - rce(s_s),
-                _theta_unif_ro_raw(s_n, s_1, theta_1, ro, burg, THETA_REF) - rce(s_n),
-                _int_diff(s_s) - _int_diff(s_1),
-                _int_diff(s_n) - _int_diff(s_1),
-            ]
-
         ref = scipy.optimize.root(
-            _closed_form, sol_amc, method="lm", options={"xtol": 1e-15}
+            _unif_ro_closed_form_resid,
+            sol_amc,
+            args=(ro, burg, sinlat_0),
+            method="lm",
+            options={"xtol": 1e-15},
         )
         assert np.abs(ref.fun).max() < 1e-10
         np.testing.assert_allclose(sol, ref.x, rtol=0, atol=1e-6)
         assert sol[0] < sol_amc[0]
         assert sol[1] > sol_amc[1]
         assert sol[2] > sol_amc[2]
+
+    def test_stepping_ro_down_reaches_low_ro(self) -> None:
+        """Lowering Ro from the AMC root in steps of 0.05, each guess
+        extrapolated linearly from the two previous roots, as the docstring
+        advises, reaches Ro = 0.3 for forcing peaking at 6 degrees, and the
+        root there solves the closed-form equations.  Its residuals were at
+        most 1.6e-9 K for continuity and 4.3e-10 K for the area-weighted
+        means (2026-11-30)."""
+        burg = 0.1 / DELTA_H
+        sinlat_0 = np.sin(np.deg2rad(6.0))
+        rce = _rce_lh88_func(sinlat_0, THETA_REF, DELTA_H)
+        init = [-0.5, 0.25, 0.55, THETA_REF * (1 + DELTA_H / 3)]
+        roots = [(1.0, equal_area_bouss(init, THETA_REF, 1 / burg, rce))]
+        for ro in np.round(np.arange(0.95, 0.29, -0.05), 2):
+            guess = roots[-1][1]
+            if len(roots) > 1:
+                (ro_1, x_1), (ro_2, x_2) = roots[-2:]
+                guess = x_2 + (x_2 - x_1) * (ro - ro_2) / (ro_2 - ro_1)
+            roots.append(
+                (
+                    ro,
+                    equal_area_unif_ro_bouss(guess, ro, burg, rce, theta_ref=THETA_REF),
+                )
+            )
+        ro, sol = roots[-1]
+        assert ro == 0.3
+        resid = _unif_ro_closed_form_resid(sol, ro, burg, sinlat_0)
+        widths = np.abs(sol[[0, 2]] - sol[1])
+        assert np.abs(resid[:2]).max() < 1e-6
+        assert (np.abs(resid[2:]) / widths).max() < 1e-6
+
+
+class TestThetaHatUnifRoBouss:
+    """The full-angle uniform-Ro field the general solver uses, computed
+    from sin(latitude)."""
+
+    @pytest.mark.parametrize("ro", [1.0, 0.5, 0.2])
+    @pytest.mark.parametrize("lat_1", [0.0, 15.0, -20.0])
+    def test_matches_grad_bal_field(self, ro: float, lat_1: float) -> None:
+        """It equals grad_bal.pot_temp_avg_unif_ro, which computes the same
+        field through degrees, at latitudes from 80 S to 80 N."""
+        lats = np.array([-80.0, -45.0, -10.0, 5.0, 30.0, 60.0, 80.0])
+        burg = 0.3
+        expected = pot_temp_avg_unif_ro(
+            lats, lat_1, 300.0, ro, theta_ref=THETA_REF, burg_num=burg
+        )
+        actual = [
+            _theta_hat_unif_ro_bouss(
+                np.sin(np.deg2rad(lat)),
+                np.sin(np.deg2rad(lat_1)),
+                300.0,
+                THETA_REF,
+                ro,
+                burg,
+            )
+            for lat in lats
+        ]
+        np.testing.assert_allclose(actual, expected, rtol=1e-12)
+
+    @pytest.mark.parametrize("sinlat", [1.05, -1.05, 1.5])
+    def test_finite_past_the_poles(self, sinlat: float) -> None:
+        """Beyond a pole, where a trial step of the root solver can land,
+        the field stays finite."""
+        assert np.isfinite(
+            _theta_hat_unif_ro_bouss(sinlat, 0.2, 300.0, THETA_REF, 0.6, 0.3)
+        )
 
 
 @_IGNORE_QUAD_WARNINGS
