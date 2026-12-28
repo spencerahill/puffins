@@ -16,6 +16,7 @@ import xarray as xr  # noqa: E402
 from matplotlib.backends.backend_agg import FigureCanvasAgg  # noqa: E402
 from matplotlib.backends.backend_pdf import RendererPdf  # noqa: E402
 from matplotlib.colors import BoundaryNorm, ListedColormap  # noqa: E402
+from matplotlib.patches import Circle  # noqa: E402
 from matplotlib.text import Text  # noqa: E402
 
 from puffins.plotting import (  # noqa: E402
@@ -196,6 +197,30 @@ class TestLabelCurve:
         def draw_and_measure(renderer: Any) -> None:
             draw(renderer)
             boxes.append(text.get_window_extent())
+
+        with mock.patch.object(text, "draw", draw_and_measure):
+            fig.savefig(io.BytesIO(), format="pdf")
+        fig.canvas.draw()
+        (box,) = boxes
+        return matplotlib.transforms.Bbox(box.get_points() * fig.dpi / 72.0)
+
+    @staticmethod
+    def pdf_patch_extent(
+        ax_: matplotlib.axes.Axes, text: Text
+    ) -> matplotlib.transforms.Bbox:
+        """The text's bbox patch as matplotlib lays it out while saving the
+        figure to PDF, in the figure's display pixels; the canvas is drawn
+        again afterwards."""
+        fig = ax_.get_figure(root=True)
+        assert fig is not None
+        boxes = []
+        draw = text.draw
+
+        def draw_and_measure(renderer: Any) -> None:
+            draw(renderer)
+            patch = text.get_bbox_patch()
+            assert patch is not None
+            boxes.append(patch.get_window_extent())
 
         with mock.patch.object(text, "draw", draw_and_measure):
             fig.savefig(io.BytesIO(), format="pdf")
@@ -1075,6 +1100,300 @@ class TestLabelCurve:
         half_width = note.arrow_patch.get_linewidth() * 100 / 72.0 / 2.0
         past_end = label_canvas.x0 - max(note_canvas.x1, note_pdf.x1)
         assert 0.0 < past_end - half_width < 1.0
+
+    def test_avoid_text_bbox_patch(self) -> None:
+        """A text in ``avoid`` with a ``bbox`` patch is avoided with its patch
+        on the canvas and in a saved PDF, and its patch is left as it was.
+
+        Reproduces issue #103: with a round patch padded by 0.8 around "note",
+        the patch reaches x = 93.1 display pixels while the glyphs stop at 82.
+        The label must start past the patch, not inside it.
+
+        """
+        _, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=100)
+        ax_.set_xlim(0.0, 10.0)
+        ax_.set_ylim(-1.0, 5.0)
+        x = np.linspace(0.0, 10.0, 101)
+        own = np.ones_like(x)
+        note = ax_.text(
+            0.0,
+            1.3,
+            "note",
+            va="center",
+            bbox={"boxstyle": "round", "pad": 0.8, "fc": "w"},
+        )
+        patch = note.get_bbox_patch()
+        assert patch is not None
+        self.extent(ax_, note)
+        patch_canvas = patch.get_window_extent()
+        patch_pdf = self.pdf_patch_extent(ax_, note)
+        half_lw = patch.get_linewidth() * 100.0 / 72.0 / 2.0
+        patch_canvas_stroked = patch_canvas.padded(half_lw)
+        patch_pdf_stroked = patch_pdf.padded(half_lw)
+        label = label_curve(ax_, x, [own], 0, "a", side="above", avoid=[note])
+        assert label is not None
+        # Measuring the PDF layout leaves the note's patch as it was, before
+        # any further draw.
+        assert patch.get_window_extent().bounds == patch_canvas.bounds
+        label_canvas = self.extent(ax_, label)
+        label_pdf = self.pdf_extent(ax_, label)
+        for box in (label_canvas, label_pdf):
+            assert not box.overlaps(patch_canvas_stroked)
+            assert not box.overlaps(patch_pdf_stroked)
+        step_px = float(
+            np.diff(ax_.transData.transform([[0.0, 0.0], [0.1, 0.0]])[:, 0])[0]
+        )
+        assert (
+            0.0
+            < label_canvas.x0 - max(patch_canvas_stroked.x1, patch_pdf_stroked.x1)
+            <= step_px
+        )
+
+    def test_avoid_text_bbox_patch_thick_outline(self) -> None:
+        """A bbox patch's visible stroke half-linewidth is avoided on both
+        the canvas and in a saved PDF.
+
+        With ``lw=6``, the red outline extends 3 points (4.17 pixels at 100
+        dpi) past the patch centerline; the label must clear the outline, not
+        only the centerline.
+
+        """
+        _, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=100)
+        ax_.set_xlim(0.0, 10.0)
+        ax_.set_ylim(-1.0, 5.0)
+        x = np.linspace(0.0, 10.0, 101)
+        own = np.ones_like(x)
+        note = ax_.text(
+            0.0,
+            1.3,
+            "note",
+            va="center",
+            bbox={"boxstyle": "round", "pad": 0.8, "fc": "w", "ec": "red", "lw": 6},
+        )
+        patch = note.get_bbox_patch()
+        assert patch is not None
+        self.extent(ax_, note)
+        half_lw = 6.0 * 100.0 / 72.0 / 2.0
+        patch_canvas = patch.get_window_extent().padded(half_lw)
+        patch_pdf = self.pdf_patch_extent(ax_, note).padded(half_lw)
+        label = label_curve(ax_, x, [own], 0, "a", side="above", avoid=[note])
+        assert label is not None
+        label_canvas = self.extent(ax_, label)
+        label_pdf = self.pdf_extent(ax_, label)
+        for box in (label_canvas, label_pdf):
+            assert not box.overlaps(patch_canvas)
+            assert not box.overlaps(patch_pdf)
+        step_px = float(
+            np.diff(ax_.transData.transform([[0.0, 0.0], [0.1, 0.0]])[:, 0])[0]
+        )
+        assert 0.0 < label_canvas.x0 - max(patch_canvas.x1, patch_pdf.x1) <= step_px
+
+    @pytest.mark.parametrize(
+        "bbox_kw",
+        [
+            {"boxstyle": "round", "pad": 0.8, "fc": "none", "ec": "none"},
+            {"boxstyle": "round", "pad": 0.8, "fc": "w", "ec": "k", "alpha": 0.0},
+            {"boxstyle": "round", "pad": 0.8, "fc": "none", "ls": "none"},
+            {
+                "boxstyle": "round",
+                "pad": 0.8,
+                "fc": "none",
+                "ec": "none",
+                "hatchcolor": "none",
+                "hatch": "/",
+            },
+        ],
+    )
+    def test_avoid_transparent_bbox_patch_is_ignored(
+        self, bbox_kw: dict[str, Any]
+    ) -> None:
+        """A bbox patch that paints nothing does not push the label past the
+        text's glyphs."""
+        _, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=100)
+        ax_.set_xlim(0.0, 10.0)
+        ax_.set_ylim(-1.0, 5.0)
+        x = np.linspace(0.0, 1.3, 14)
+        own = np.ones_like(x)
+        note = ax_.text(0.0, 1.3, "note", va="center", bbox=bbox_kw)
+        patch = note.get_bbox_patch()
+        assert patch is not None
+        self.extent(ax_, note)
+        patch_raw = patch.get_window_extent()
+        label = label_curve(ax_, x, [own], 0, "a", side="above", avoid=[note])
+        assert label is not None
+        label_box = self.extent(ax_, label)
+        assert not label_box.overlaps(self.extent(ax_, note))
+        assert label_box.x0 < patch_raw.x1
+
+    def test_avoid_bbox_patch_clipped_out_by_clip_path(self) -> None:
+        """A bbox patch clipped away by a disjoint ``clip_path`` does not
+        block a label."""
+        _, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=100)
+        ax_.set_xlim(0.0, 10.0)
+        ax_.set_ylim(-1.0, 5.0)
+        x = np.linspace(0.0, 1.3, 14)
+        own = np.ones_like(x)
+        note = ax_.text(
+            0.0,
+            1.3,
+            "note",
+            va="center",
+            bbox={"boxstyle": "round", "pad": 0.8, "fc": "w"},
+        )
+        patch = note.get_bbox_patch()
+        assert patch is not None
+        patch.set_clip_on(True)
+        patch.set_clip_path(Circle((7.0, 3.0), 0.3, transform=ax_.transData))
+        self.extent(ax_, note)
+        patch_raw = patch.get_window_extent()
+        label = label_curve(ax_, x, [own], 0, "a", side="above", avoid=[note])
+        assert label is not None
+        label_box = self.extent(ax_, label)
+        assert not label_box.overlaps(self.extent(ax_, note))
+        assert label_box.x0 < patch_raw.x1
+
+    def test_avoid_text_bbox_patch_wider_in_pdf(self) -> None:
+        """A padded bbox patch wider in a PDF than on the canvas is avoided by
+        its PDF extent as well.
+
+        At 72 dpi, "Southern Oscillation Index" is wider in a saved PDF than
+        on the canvas, so its padded bbox patch extends farther right in the
+        PDF too.  With points under 0.2 pixels apart, the label must clear
+        the PDF patch, not only the canvas patch.
+
+        """
+        _, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=72)
+        ax_.set_xlim(0.0, 10.0)
+        ax_.set_ylim(-1.0, 5.0)
+        x = np.linspace(0.0, 10.0, 2001)
+        own = np.ones_like(x)
+        note = ax_.text(
+            0.0,
+            1.3,
+            "Southern Oscillation Index",
+            va="center",
+            bbox={"boxstyle": "round", "pad": 0.8, "fc": "w"},
+        )
+        patch = note.get_bbox_patch()
+        assert patch is not None
+        self.extent(ax_, note)
+        patch_canvas = patch.get_window_extent()
+        patch_pdf = self.pdf_patch_extent(ax_, note)
+        assert patch_pdf.x1 > patch_canvas.x1 + 1.0  # the premise above
+        label = label_curve(ax_, x, [own], 0, "a", side="above", avoid=[note])
+        assert label is not None
+        assert patch.get_window_extent().bounds == patch_canvas.bounds
+        label_canvas = self.extent(ax_, label)
+        label_pdf = self.pdf_extent(ax_, label)
+        for box in (label_canvas, label_pdf):
+            assert not box.overlaps(patch_canvas)
+            assert not box.overlaps(patch_pdf)
+
+    def test_avoid_annotation_with_bbox_patch(self) -> None:
+        """An Annotation in ``avoid`` with both a bbox patch and an arrow is
+        avoided with its patch on the canvas and in a PDF, leaving the
+        annotation, its patch and its arrow unchanged."""
+        _, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=100)
+        ax_.set_xlim(0.0, 10.0)
+        ax_.set_ylim(-1.0, 5.0)
+        x = np.linspace(0.0, 10.0, 101)
+        own = np.ones_like(x)
+        note = ax_.annotate(
+            "note",
+            xy=(0.0, 3.5),
+            xytext=(15.0, -75.0),
+            textcoords="offset points",
+            va="center",
+            arrowprops={"arrowstyle": "->"},
+            bbox={"boxstyle": "round", "pad": 0.8, "fc": "w"},
+        )
+        patch = note.get_bbox_patch()
+        assert patch is not None and note.arrow_patch is not None
+        note_canvas = self.extent(ax_, note)
+        patch_canvas = patch.get_window_extent()
+        arrow_canvas = note.arrow_patch.get_window_extent()
+        patch_pdf = self.pdf_patch_extent(ax_, note)
+        label = label_curve(ax_, x, [own], 0, "a", side="above", avoid=[note])
+        assert label is not None
+        assert patch.get_window_extent().bounds == patch_canvas.bounds
+        assert note.arrow_patch.get_window_extent().bounds == arrow_canvas.bounds
+        assert note.get_window_extent().bounds == note_canvas.bounds
+        for box in (self.extent(ax_, label), self.pdf_extent(ax_, label)):
+            assert not box.overlaps(patch_canvas)
+            assert not box.overlaps(patch_pdf)
+
+    def test_avoid_hidden_bbox_patch_and_empty_text_with_bbox(self) -> None:
+        """A hidden bbox patch is not avoided, and an empty text with a bbox
+        draws neither text nor patch so it blocks nothing."""
+        _, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=100)
+        ax_.set_xlim(0.0, 10.0)
+        ax_.set_ylim(-1.0, 5.0)
+        x = np.linspace(0.0, 10.0, 101)
+        own = np.ones_like(x)
+        note = ax_.text(
+            0.0,
+            1.3,
+            "note",
+            va="center",
+            bbox={"boxstyle": "round", "pad": 0.8, "fc": "w"},
+        )
+        patch = note.get_bbox_patch()
+        assert patch is not None
+        self.extent(ax_, note)
+        patch_canvas = patch.get_window_extent()
+        patch.set_visible(False)
+        label = label_curve(ax_, x, [own], 0, "a", side="above", avoid=[note])
+        assert label is not None
+        # Clears the glyphs, so it lands inside where the hidden patch was.
+        label_box = self.extent(ax_, label)
+        assert not label_box.overlaps(self.extent(ax_, note))
+        assert label_box.x0 < patch_canvas.x1
+        label.remove()
+        note.remove()
+
+        empty = ax_.text(
+            0.5,
+            1.3,
+            "",
+            va="center",
+            bbox={"boxstyle": "round", "pad": 0.8, "fc": "w"},
+        )
+        label_empty = label_curve(ax_, x, [own], 0, "a", side="above", avoid=[empty])
+        assert label_empty is not None
+        assert label_empty.get_position()[0] == 0.0
+
+    def test_avoid_mix_of_bbox_and_plain_texts(self) -> None:
+        """Multiple avoided artists — a bbox-padded text, a plain text, and
+        None — are each avoided by their own drawn extent."""
+        _, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=100)
+        ax_.set_xlim(0.0, 10.0)
+        ax_.set_ylim(-1.0, 5.0)
+        x = np.linspace(0.0, 10.0, 101)
+        own = np.ones_like(x)
+        boxed = ax_.text(
+            0.0,
+            1.3,
+            "note",
+            va="center",
+            bbox={"boxstyle": "round", "pad": 0.8, "fc": "w"},
+        )
+        plain = ax_.text(1.5, 1.3, "plain", va="center")
+        patch = boxed.get_bbox_patch()
+        assert patch is not None
+        self.extent(ax_, boxed)
+        boxed_patch_canvas = patch.get_window_extent()
+        boxed_patch_pdf = self.pdf_patch_extent(ax_, boxed)
+        plain_canvas = self.extent(ax_, plain)
+        plain_pdf = self.pdf_extent(ax_, plain)
+        label = label_curve(
+            ax_, x, [own], 0, "a", side="above", avoid=[boxed, None, plain]
+        )
+        assert label is not None
+        for box in (self.extent(ax_, label), self.pdf_extent(ax_, label)):
+            assert not box.overlaps(boxed_patch_canvas)
+            assert not box.overlaps(boxed_patch_pdf)
+            assert not box.overlaps(plain_canvas)
+            assert not box.overlaps(plain_pdf)
 
     def test_resizes_no_window(
         self, axes: matplotlib.axes.Axes, monkeypatch: pytest.MonkeyPatch

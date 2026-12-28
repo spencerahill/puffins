@@ -20,8 +20,9 @@ from matplotlib.axes import Axes
 from matplotlib.backends.backend_pdf import PdfFile, RendererPdf
 from matplotlib.colors import Colormap
 from matplotlib.figure import Figure
+from matplotlib.patches import FancyBboxPatch
 from matplotlib.text import Annotation, Text
-from matplotlib.transforms import Bbox
+from matplotlib.transforms import Bbox, TransformedPath
 
 from ._typing import ArrayLike
 from .names import LAT_STR
@@ -503,19 +504,71 @@ def _pdf_renderer(fig: Figure) -> RendererPdf:
     return RendererPdf(PdfFile(io.BytesIO()), 72, height, width)
 
 
+def _patch_window_extent(patch: FancyBboxPatch, dpi: float) -> Bbox | None:
+    """The bbox patch's painted extent at ``dpi``, widened by half its stroke
+    width when its edge is drawn, or None if the patch paints nothing."""
+    if not patch.get_visible():
+        return None
+    alpha = patch.get_alpha()
+    if alpha is not None and alpha <= 0.0:
+        return None
+    has_fill = patch.get_fill() and colors.to_rgba(patch.get_facecolor())[3] > 0.0
+    has_stroke = (
+        colors.to_rgba(patch.get_edgecolor())[3] > 0.0
+        and patch.get_linewidth() > 0.0
+        and patch.get_linestyle() not in ("none", "None", " ", "")
+    )
+    has_hatch = (
+        bool(patch.get_hatch()) and colors.to_rgba(patch.get_hatchcolor())[3] > 0.0
+    )
+    if not (has_fill or has_stroke or has_hatch):
+        return None
+    box = patch.get_window_extent()
+    if has_stroke:
+        box = box.padded(patch.get_linewidth() * dpi / 72.0 / 2.0)
+    if patch.get_clip_on():
+        clip_box = patch.get_clip_box()
+        if clip_box is not None:
+            clipped = Bbox.intersection(box, clip_box)
+            if clipped is None:
+                return None
+            box = clipped
+        clip_path = patch.get_clip_path()
+        if isinstance(clip_path, TransformedPath):
+            return Bbox.intersection(
+                box, clip_path.get_fully_transformed_path().get_extents()
+            )
+    return box
+
+
+def _canvas_extent(text: Text) -> Bbox:
+    """The text's box on the canvas, joined with its bbox patch if drawn,
+    without an Annotation's arrow."""
+    box = Text.get_window_extent(text)
+    patch = text.get_bbox_patch()
+    if patch is not None and text.get_text() != "":
+        fig = cast(Figure, text.get_figure(root=True))
+        patch_box = _patch_window_extent(patch, fig.dpi)
+        if patch_box is not None:
+            box = Bbox.union([box, patch_box])
+    return box
+
+
 def _pdf_extent(text: Text, renderer: RendererPdf) -> Bbox:
     """The text's box as a saved PDF lays it out, in the figure's display
-    pixels.
+    pixels, joined with its bbox patch if drawn.
 
-    A PDF lays text out at 72 dpi from unhinted glyphs, so its box can be
-    wider or narrower than on the figure's canvas.  The figure is set to 72
-    dpi for the measurement, as ``savefig`` sets it for a PDF, and its
-    canvas is detached from its window meanwhile, as ``savefig`` detaches
-    it: each change of dpi otherwise resizes the window, which on a screen
-    backend can change the figure's size.  Measured on a copy, so that the
-    text keeps the renderer it caches for the canvas.  An Annotation is
-    measured without its arrow, which the copy shares with the original and
-    which laying it out for a PDF would move.
+    A PDF lays text out at 72 dpi from unhinted glyphs, so its box, and any
+    padded bbox patch around it, can be wider or narrower than on the
+    figure's canvas.  The figure is set to 72 dpi for the measurement, as
+    ``savefig`` sets it for a PDF, and its canvas is detached from its window
+    meanwhile, as ``savefig`` detaches it: each change of dpi otherwise
+    resizes the window, which on a screen backend can change the figure's
+    size.  Measured on a copy, so that the text keeps the renderer it caches
+    for the canvas, and its bbox patch is copied so that laying it out for a
+    PDF leaves the original patch unchanged.  An Annotation is measured
+    without its arrow, which the copy shares with the original and which
+    laying it out for a PDF would move.
     """
     fig = cast(Figure, text.get_figure(root=True))
     canvas, dpi = fig.canvas, fig.dpi
@@ -524,12 +577,26 @@ def _pdf_extent(text: Text, renderer: RendererPdf) -> Bbox:
     if isinstance(measured, Annotation):
         measured.arrowprops = None
         measured.arrow_patch = None
+    patch = measured.get_bbox_patch()
+    measured_patch = (
+        copy.copy(patch)
+        if patch is not None and patch.get_visible() and measured.get_text() != ""
+        else None
+    )
+    if measured_patch is not None:
+        # Matplotlib's stubs omit _bbox_patch.
+        measured._bbox_patch = measured_patch  # type: ignore[attr-defined]
     try:
         canvas.manager = None
         fig.dpi = 72.0
         # The dpi argument of Text.get_window_extent sets the figure's dpi
         # with the window attached, and an Annotation's takes no dpi.
         box = measured.get_window_extent(renderer)
+        if measured_patch is not None:
+            measured.update_bbox_position_size(renderer)
+            patch_box = _patch_window_extent(measured_patch, 72.0)
+            if patch_box is not None:
+                box = Bbox.union([box, patch_box])
     finally:
         # The dpi first, with the window still detached; the window is
         # reattached even if restoring the dpi raises.
@@ -694,8 +761,10 @@ def label_curve(
         near edge; positive.
     avoid : sequence of matplotlib.text.Text or None
         Labels already placed, which this one must not overlap on the canvas
-        or in a PDF.  An Annotation's arrow counts as well, as the path the
-        canvas draws it along, widened by half its line width either side.
+        or in a PDF.  Any visible bounding-box patch around a text counts as
+        well, widened by half its line width when edged, on the canvas and as
+        laid out in a PDF.  An Annotation's arrow counts as well, as the path
+        the canvas draws it along, widened by half its line width either side.
         An Annotation positioned in pixels, by ``"figure pixels"``,
         ``"axes pixels"`` or ``"offset pixels"``, has its arrow elsewhere in
         a PDF, where the label can overlap it.  Measuring an Annotation
@@ -761,10 +830,10 @@ def label_curve(
         # the narrower of the two, with its extreme up to gap past the wider.
         reach = float(np.hypot(gap_px, gap_px + abs(on_canvas.width - in_pdf.width)))
         avoided = [t for t in avoid if t is not None and _drawn(t)]
-        # Each text's own box, without an Annotation's arrow, which
-        # Text.get_window_extent leaves out.
+        # Each text's own box (with any drawn bbox patch), without an
+        # Annotation's arrow, which Text.get_window_extent leaves out.
         others_placed = [
-            Bbox.union([Text.get_window_extent(t), _pdf_extent(t, pdf_renderer)])
+            Bbox.union([_canvas_extent(t), _pdf_extent(t, pdf_renderer)])
             for t in avoided
         ]
         # Each arrow as the path the canvas draws, with half its line width,
