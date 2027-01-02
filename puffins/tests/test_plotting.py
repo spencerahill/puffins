@@ -1076,6 +1076,160 @@ class TestLabelCurve:
         past_end = label_canvas.x0 - max(note_canvas.x1, note_pdf.x1)
         assert 0.0 < past_end - half_width < 1.0
 
+    @pytest.mark.parametrize(
+        ("xy", "xycoords", "xytext", "textcoords"),
+        [
+            ((250.0, 87.5), "figure pixels", (0.0, 1.3), "data"),
+            ((190.0, 50.0), "axes pixels", (0.0, 1.3), "data"),
+            ((0.0, 1.3), "data", (120.0, 20.0), "offset pixels"),
+        ],
+    )
+    def test_avoid_annotation_positioned_in_pixels_in_pdf(
+        self,
+        xy: tuple[float, float],
+        xycoords: str,
+        xytext: tuple[float, float],
+        textcoords: str,
+    ) -> None:
+        """An Annotation positioned in pixels has its arrow cleared on both
+        the canvas and in a saved PDF, without moving the original arrow."""
+        fig, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=100)
+        ax_.set_xlim(0.0, 10.0)
+        ax_.set_ylim(-1.0, 5.0)
+        x = np.linspace(0.0, 10.0, 401)
+        own = np.ones_like(x)
+        note = ax_.annotate(
+            "note",
+            xy=xy,
+            xycoords=xycoords,
+            xytext=xytext,
+            textcoords=textcoords,
+            va="center",
+            arrowprops={"arrowstyle": "->"},
+        )
+        assert note.arrow_patch is not None
+        fig.canvas.draw()
+        canvas_arrow_before = note.arrow_patch.get_transform().transform_path(
+            note.arrow_patch.get_path()
+        )
+        canvas_arrow_bounds = note.arrow_patch.get_window_extent().bounds
+        label = label_curve(ax_, x, [own], 0, "a", side="above", avoid=[note])
+        assert label is not None
+        # Original arrow was not moved by PDF measurement.
+        assert note.arrow_patch.get_window_extent().bounds == canvas_arrow_bounds
+
+        # Capture the actual arrow path drawn during savefig to PDF.
+        pdf_paths: list[matplotlib.path.Path] = []
+        orig_draw = note.arrow_patch.draw
+
+        def capture_pdf_arrow(renderer: Any) -> None:
+            orig_draw(renderer)
+            assert note.arrow_patch is not None
+            raw = note.arrow_patch.get_transform().transform_path(
+                note.arrow_patch.get_path()
+            )
+            pdf_paths.append(
+                matplotlib.path.Path(
+                    np.asarray(raw.vertices, dtype=float) * fig.dpi / 72.0,
+                    raw.codes,
+                )
+            )
+
+        with mock.patch.object(note.arrow_patch, "draw", capture_pdf_arrow):
+            fig.savefig(io.BytesIO(), format="pdf")
+        fig.canvas.draw()
+        (pdf_arrow,) = pdf_paths
+
+        label_canvas = self.extent(ax_, label)
+        label_pdf = self.pdf_extent(ax_, label)
+        assert not canvas_arrow_before.intersects_bbox(label_canvas, filled=True)
+        assert not pdf_arrow.intersects_bbox(label_pdf, filled=True)
+
+    def test_avoid_annotation_relative_to_another_artist_preserves_cache(self) -> None:
+        """Measuring an Annotation positioned relative to another artist leaves
+        that artist's cached renderer and arrow intact, regardless of order in
+        ``avoid``."""
+        # Order independence at 100 dpi (reproducer from issue #102).
+        placements = []
+        for reversed_order in (False, True):
+            fig, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=100)
+            ax_.set_xlim(0.0, 10.0)
+            ax_.set_ylim(-1.0, 5.0)
+            x = np.linspace(0.0, 10.0, 401)
+            own = np.ones_like(x)
+            first = ax_.text(0.0, 1.3, "Southern Oscillation Index", va="center")
+            second = ax_.annotate(
+                "second",
+                xy=(0.5, 0.0),
+                xycoords=first,
+                xytext=(0, -60),
+                textcoords="offset points",
+                ha="center",
+                va="top",
+            )
+            fig.canvas.draw()
+            first_before = first.get_window_extent().bounds
+            avoid_list: list[Text] = (
+                [second, first] if reversed_order else [first, second]
+            )
+            label = label_curve(ax_, x, [own], 0, "a", side="above", avoid=avoid_list)
+            assert label is not None
+            # Cached canvas extent of `first` is untouched before any redraw.
+            assert first.get_window_extent().bounds == first_before
+            label_canvas = self.extent(ax_, label)
+            assert not label_canvas.overlaps(self.extent(ax_, first))
+            placements.append(label_canvas.bounds)
+            plt.close(fig)
+        assert placements[0] == placements[1]
+
+        # At 200 dpi, referencing another Annotation also preserves its extent
+        # and its arrow patch without requiring a redraw.
+        fig, ax_ = plt.subplots(figsize=(4.0, 3.0), dpi=200)
+        ax_.set_xlim(0.0, 10.0)
+        ax_.set_ylim(-1.0, 5.0)
+        x = np.linspace(0.0, 10.0, 201)
+        own = np.ones_like(x)
+        anchor_text = ax_.text(0.0, 1.3, "Southern Oscillation Index", va="center")
+        anchor_ann = ax_.annotate(
+            "first",
+            xy=(3.0, 2.0),
+            xytext=(0.5, 3.5),
+            arrowprops={"arrowstyle": "->"},
+        )
+        rel_text = ax_.annotate(
+            "rel-text",
+            xy=(0.5, 0.0),
+            xycoords=anchor_text,
+            xytext=(0, -40),
+            textcoords="offset points",
+        )
+        rel_ann = ax_.annotate(
+            "rel-ann",
+            xy=(0.5, 0.0),
+            xycoords=(anchor_ann, "axes fraction"),
+            xytext=(0, -40),
+            textcoords="offset points",
+        )
+        fig.canvas.draw()
+        assert anchor_ann.arrow_patch is not None
+        anchor_text_before = anchor_text.get_window_extent().bounds
+        anchor_ann_before = anchor_ann.get_window_extent().bounds
+        anchor_arrow_before = anchor_ann.arrow_patch.get_window_extent().bounds
+        label = label_curve(
+            ax_,
+            x,
+            [own],
+            0,
+            "a",
+            side="above",
+            avoid=[rel_text, rel_ann, anchor_text, anchor_ann],
+        )
+        assert label is not None
+        assert anchor_text.get_window_extent().bounds == anchor_text_before
+        assert anchor_ann.get_window_extent().bounds == anchor_ann_before
+        assert anchor_ann.arrow_patch.get_window_extent().bounds == anchor_arrow_before
+        plt.close(fig)
+
     def test_resizes_no_window(
         self, axes: matplotlib.axes.Axes, monkeypatch: pytest.MonkeyPatch
     ) -> None:
