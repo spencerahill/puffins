@@ -16,10 +16,12 @@ from faceted import faceted as fac_faceted
 from faceted import faceted_ax as fac_ax
 from matplotlib import colors, gridspec, ticker
 from matplotlib import pyplot as plt
+from matplotlib.artist import Artist
 from matplotlib.axes import Axes
 from matplotlib.backends.backend_pdf import PdfFile, RendererPdf
 from matplotlib.colors import Colormap
 from matplotlib.figure import Figure
+from matplotlib.path import Path
 from matplotlib.text import Annotation, Text
 from matplotlib.transforms import Bbox
 
@@ -503,33 +505,81 @@ def _pdf_renderer(fig: Figure) -> RendererPdf:
     return RendererPdf(PdfFile(io.BytesIO()), 72, height, width)
 
 
-def _pdf_extent(text: Text, renderer: RendererPdf) -> Bbox:
-    """The text's box as a saved PDF lays it out, in the figure's display
-    pixels.
+def _clone_coords_for_pdf(coords: Any, memo: dict[int, Artist], dpi_cor: float) -> Any:
+    """Replace any Artist in an Annotation's coordinates with a copy."""
+    if isinstance(coords, Artist):
+        return _clone_artist_for_pdf(coords, memo, dpi_cor)
+    if isinstance(coords, tuple):
+        return tuple(_clone_coords_for_pdf(c, memo, dpi_cor) for c in coords)
+    return coords
+
+
+def _clone_artist_for_pdf(
+    artist: Artist, memo: dict[int, Artist], dpi_cor: float
+) -> Artist:
+    """Shallow-copy an artist for PDF measurement without mutating the original."""
+    artist_id = id(artist)
+    if artist_id in memo:
+        return memo[artist_id]
+    cloned = copy.copy(artist)
+    memo[artist_id] = cloned
+    if isinstance(cloned, Text):
+        bbox_patch = cloned.get_bbox_patch()
+        if bbox_patch is not None:
+            cast(Any, cloned)._bbox_patch = copy.copy(bbox_patch)
+    if isinstance(cloned, Annotation):
+        if cloned.arrow_patch is not None:
+            arrow: Any = copy.copy(cloned.arrow_patch)
+            if arrow._posA_posB is not None:
+                arrow._posA_posB = list(arrow._posA_posB)
+            arrow._dpi_cor = dpi_cor
+            cloned.arrow_patch = arrow
+        cloned.xycoords = _clone_coords_for_pdf(cloned.xycoords, memo, dpi_cor)
+        cloned.anncoords = _clone_coords_for_pdf(cloned.anncoords, memo, dpi_cor)
+    return cloned
+
+
+def _pdf_layout(text: Text, renderer: RendererPdf) -> tuple[Bbox | None, Path | None]:
+    """The text's box and (for an Annotation with an arrow) its arrow path as
+    a saved PDF lays them out, in the figure's display pixels.
 
     A PDF lays text out at 72 dpi from unhinted glyphs, so its box can be
-    wider or narrower than on the figure's canvas.  The figure is set to 72
-    dpi for the measurement, as ``savefig`` sets it for a PDF, and its
-    canvas is detached from its window meanwhile, as ``savefig`` detaches
-    it: each change of dpi otherwise resizes the window, which on a screen
-    backend can change the figure's size.  Measured on a copy, so that the
-    text keeps the renderer it caches for the canvas.  An Annotation is
-    measured without its arrow, which the copy shares with the original and
-    which laying it out for a PDF would move.
+    wider or narrower than on the figure's canvas, and an Annotation
+    positioned in pixels or relative to another artist can have its arrow
+    elsewhere in a PDF.  The figure is set to 72 dpi for the measurement, as
+    ``savefig`` sets it for a PDF, and its canvas is detached from its window
+    meanwhile, as ``savefig`` detaches it: each change of dpi otherwise
+    resizes the window, which on a screen backend can change the figure's
+    size.  Measured on copies of the text, its arrow patch, and any artists
+    it is positioned relative to, so every original artist keeps the renderer
+    and arrow position it cached for the canvas.
     """
     fig = cast(Figure, text.get_figure(root=True))
     canvas, dpi = fig.canvas, fig.dpi
     manager = canvas.manager
-    measured = copy.copy(text)
-    if isinstance(measured, Annotation):
-        measured.arrowprops = None
-        measured.arrow_patch = None
+    dpi_cor = float(cast(Any, renderer.points_to_pixels(1.0)))
+    measured = cast(Text, _clone_artist_for_pdf(text, {}, dpi_cor))
+    box: Bbox | None = None
+    arrow_path: Path | None = None
     try:
         canvas.manager = None
         fig.dpi = 72.0
-        # The dpi argument of Text.get_window_extent sets the figure's dpi
-        # with the window attached, and an Annotation's takes no dpi.
-        box = measured.get_window_extent(renderer)
+        if isinstance(measured, Annotation):
+            check_xy = getattr(measured, "_check_xy", None)
+            if check_xy is None or bool(check_xy(renderer)):
+                measured.update_positions(renderer)
+                if measured.arrow_patch is not None:
+                    cast(Any, measured.arrow_patch)._dpi_cor = dpi_cor
+                    raw_path = measured.arrow_patch.get_transform().transform_path(
+                        measured.arrow_patch.get_path()
+                    )
+                    vertices = np.asarray(raw_path.vertices, dtype=float)
+                    arrow_path = Path(vertices * (dpi / 72.0), raw_path.codes)
+                box = Text.get_window_extent(measured, renderer)
+        else:
+            # The dpi argument of Text.get_window_extent sets the figure's dpi
+            # with the window attached, and an Annotation's takes no dpi.
+            box = measured.get_window_extent(renderer)
     finally:
         # The dpi first, with the window still detached; the window is
         # reattached even if restoring the dpi raises.
@@ -537,7 +587,14 @@ def _pdf_extent(text: Text, renderer: RendererPdf) -> Bbox:
             fig.dpi = dpi
         finally:
             canvas.manager = manager
-    return Bbox(box.get_points() * dpi / 72.0)
+    pdf_box = None if box is None else Bbox(box.get_points() * dpi / 72.0)
+    return pdf_box, arrow_path
+
+
+def _pdf_extent(text: Text, renderer: RendererPdf) -> Bbox:
+    """The text's box as a saved PDF lays it out, in the figure's display
+    pixels."""
+    return cast(Bbox, _pdf_layout(text, renderer)[0])
 
 
 def _drawn(text: Text) -> bool:
@@ -694,14 +751,9 @@ def label_curve(
         near edge; positive.
     avoid : sequence of matplotlib.text.Text or None
         Labels already placed, which this one must not overlap on the canvas
-        or in a PDF.  An Annotation's arrow counts as well, as the path the
-        canvas draws it along, widened by half its line width either side.
-        An Annotation positioned in pixels, by ``"figure pixels"``,
-        ``"axes pixels"`` or ``"offset pixels"``, has its arrow elsewhere in
-        a PDF, where the label can overlap it.  Measuring an Annotation
-        positioned relative to another artist leaves that artist's own
-        measurement wrong until the next draw, so list that artist before
-        the Annotation.  Texts not drawn, being hidden or clipped, and None
+        or in a PDF.  An Annotation's arrow counts as well, as the paths
+        drawn on the canvas and in a PDF, widened by half its line width
+        either side.  Texts not drawn, being hidden or clipped, and None
         entries, as from earlier calls that placed nothing, are skipped.
     **text_kwargs
         Passed to ``Axes.text``, such as ``color`` and ``fontsize``.  The
@@ -762,21 +814,29 @@ def label_curve(
         reach = float(np.hypot(gap_px, gap_px + abs(on_canvas.width - in_pdf.width)))
         avoided = [t for t in avoid if t is not None and _drawn(t)]
         # Each text's own box, without an Annotation's arrow, which
-        # Text.get_window_extent leaves out.
+        # Text.get_window_extent leaves out, and each arrow as drawn on the
+        # canvas and as laid out in a PDF, widened by half its line width.
+        pdf_layouts = [_pdf_layout(t, pdf_renderer) for t in avoided]
         others_placed = [
-            Bbox.union([Text.get_window_extent(t), _pdf_extent(t, pdf_renderer)])
-            for t in avoided
+            Bbox.union([Text.get_window_extent(t), pdf_box])
+            if pdf_box is not None
+            else Text.get_window_extent(t)
+            for t, (pdf_box, _) in zip(avoided, pdf_layouts)
         ]
-        # Each arrow as the path the canvas draws, with half its line width,
-        # by which a label must clear the path.
-        arrows = [
-            (
-                t.arrow_patch.get_transform().transform_path(t.arrow_patch.get_path()),
-                t.arrow_patch.get_linewidth() * fig.dpi / 72.0 / 2.0,
-            )
-            for t in avoided
-            if isinstance(t, Annotation) and t.arrow_patch is not None
-        ]
+        arrows: list[tuple[Path, float]] = []
+        for t, (_, pdf_arrow) in zip(avoided, pdf_layouts):
+            if isinstance(t, Annotation) and t.arrow_patch is not None:
+                half_width = t.arrow_patch.get_linewidth() * fig.dpi / 72.0 / 2.0
+                arrows.append(
+                    (
+                        t.arrow_patch.get_transform().transform_path(
+                            t.arrow_patch.get_path()
+                        ),
+                        half_width,
+                    )
+                )
+                if pdf_arrow is not None:
+                    arrows.append((pdf_arrow, half_width))
         # Display x from x alone: a NaN y makes the transform's x NaN as well,
         # which would drop the other curves' points where the labeled one is
         # missing.
